@@ -35,12 +35,27 @@ A servicing run:
    left. A service that refuses to stop, or a runner still running 7 minutes
    later, fails the run before anything is installed and the runner is brought
    back. When the runner stays busy for `max_wait_minutes`, the run records
-   `deferred` and tries again the next day.
+   `deferred` and tries again the next day. On Windows, runner services that
+   start automatically are switched to manual start before they are stopped
+   (their original start types are saved in
+   `C:\gh-runner\servicing\runner-start-types.json`), so no boot brings the
+   runner back before servicing has finished.
 4. Installs the updates and checks every result: Windows records each update's
    result code and HRESULT, Linux re-runs the candidate check. Anything left
    unapplied fails the run.
-5. Reboots only when an update requires it. Otherwise, and after the reboot,
-   it starts the runner service and waits for the listener to log
+5. Reboots only when an update requires it. On Windows, the health check that
+   runs at boot then waits up to 15 minutes for servicing to finish: no restart
+   flag set (Component Based Servicing `RebootPending`, `RebootInProgress` or
+   `PackagesPending`, Windows Update `RebootRequired`) and no package whose
+   latest `Microsoft-Windows-Servicing` event in the Setup log since the run
+   started still says a change is in progress or needs a restart. Some updates
+   need a second restart after the first boot, which Windows can start on its
+   own; while servicing is unfinished, or its state cannot be read, the health
+   check reboots again, up to 4 servicing reboots in all, and the runner stays
+   stopped. A Setup log entry saying a package failed to change fails the run.
+   Otherwise, and once servicing has finished,
+   it puts back the runner services' start types, starts the runner service and
+   waits for the listener to log
    `Listening for Jobs` after the log offsets recorded just before the runner
    was stopped (kept across the reboot next to the reboot marker), so a line
    written by the previous listener never counts. A runner that does not come
@@ -65,16 +80,26 @@ data: `last_result` (`success`, `no_updates`, `deferred`, `reboot_pending`,
 `last_run_start`, `last_run_end`, `consecutive_deferrals`, `updates` (with
 per-update results on Windows), `last_verify`, `last_verify_result`, the OS
 build or running and installed kernels, whether a reboot is pending,
-`installed_script_sha256` and the timer or task state. A non-zero exit from
+`installed_script_sha256` and the timer or task state; on Windows also
+`held_start_types` and `reboot_marker` (with its `reboots` count) while
+servicing holds the runner. A non-zero exit from
 `run` or `verify` means the run failed: `verify` also fails when the servicing
 reboot did not happen within 15 minutes or the updates before it did not all
-apply.
+apply, and on Windows when servicing still needs a restart after 4 servicing
+reboots or another reboot cannot be scheduled. The runner then stays stopped
+and `last_error` says why; each hourly health check looks again and brings the
+runner back once servicing has finished.
 
 ### Recovery
 
 - Runner down after a failed run: run `verify` (`-Mode verify`). It resumes a
   frozen listener, starts the enabled runner services and waits for
   `Listening for Jobs`.
+- Windows runner held after the restart limit: find out why servicing is
+  unfinished (the Setup event log and `last_error`). To bring the runner back
+  regardless, delete `C:\gh-runner\servicing\reboot-pending.json` and run
+  `-Mode verify`; it puts back the start types saved in
+  `runner-start-types.json` and starts the runner.
 - `last_error` says GitHub no longer knows the runner: the registration is
   gone and the instance must be reimaged with a fresh registration token.
 - To take servicing off an instance, run an installer rendered with

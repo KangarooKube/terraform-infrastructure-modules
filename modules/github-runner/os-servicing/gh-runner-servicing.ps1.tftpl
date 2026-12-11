@@ -3,7 +3,9 @@
 #   install  register the daily servicing task and the boot/hourly health task
 #   run      install pending security updates once the runner is idle, reboot only
 #            if an update needs it, and bring the runner back
-#   verify   restart a stopped runner and confirm it is listening for jobs
+#   verify   restart a stopped runner and confirm it is listening for jobs; after
+#            a servicing reboot, first wait for Windows servicing to finish and
+#            reboot again while it still needs a restart
 #   status   print the servicing status as JSON
 # It never registers or removes the runner, so it needs no GitHub token.
 param(
@@ -21,6 +23,7 @@ $StateDir     = 'C:\gh-runner\servicing'
 $ScriptPath   = 'C:\gh-runner\servicing\gh-runner-servicing.ps1'
 $StatusFile   = 'C:\gh-runner\servicing\status.json'
 $RebootMarker = 'C:\gh-runner\servicing\reboot-pending.json'
+$StartTypes   = 'C:\gh-runner\servicing\runner-start-types.json'
 $LogFile      = 'C:\gh-runner\servicing.log'
 $ReadyFile    = 'C:\gh-runner\ready'
 $RunTask      = 'gh-runner-servicing'
@@ -29,6 +32,12 @@ $TaskVersion  = 1
 $ServicesKey  = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $System32     = Join-Path $env:SystemRoot 'System32'
 $JobMarkers   = 'received|acknowledging runner request|running job'
+# After a servicing reboot, how long verify waits for Windows servicing to
+# finish before restarting again, and how many servicing reboots one run may take.
+$SettleMinutes = 15
+$MaxReboots    = 4
+# shutdown.exe exit code when a restart is already scheduled (ERROR_SHUTDOWN_IS_SCHEDULED).
+$ShutdownScheduled = 1190
 # Windows Update categories: Security Updates, Critical Updates, Update Rollups.
 $UpdateCategories = @(
     '0fa1201d-4330-4fa8-8ae9-b877473b6441',
@@ -128,6 +137,77 @@ function Test-ServiceDisabled([string]$Name) {
 
 function Test-Worker {
     return @(Get-Process -Name Runner.Worker -ErrorAction SilentlyContinue).Count -gt 0
+}
+
+function Get-StartType([string]$Name) {
+    $key = Get-ItemProperty -Path (Join-Path $ServicesKey $Name) -ErrorAction SilentlyContinue
+    if (-not $key) { return $null }
+    switch ([int]$key.Start) {
+        2 { if ($key.PSObject.Properties['DelayedAutostart'] -and [int]$key.DelayedAutostart -eq 1) { return 'delayed-auto' } return 'auto' }
+        3 { return 'demand' }
+        4 { return 'disabled' }
+    }
+    return [string]$key.Start
+}
+
+function Set-StartType([string]$Name, [string]$Type) {
+    $output = Invoke-Capture (Join-Path $System32 'sc.exe') @('config', $Name, 'start=', $Type)
+    if ($LASTEXITCODE -ne 0 -or (Get-StartType $Name) -ne $Type) {
+        return ('could not set runner service {0} to start {1} (sc.exe {2}): {3}' -f $Name, $Type, $LASTEXITCODE, $output.Trim())
+    }
+    return $null
+}
+
+# Switches automatically started runner services to manual start while
+# servicing has the runner stopped, so no boot, including a restart Windows
+# starts on its own to finish an update, brings the runner back before verify
+# has seen servicing finish. The original start types are saved first and put
+# back by Unlock-RunnerStartup; a type saved by an earlier, unfinished run is kept.
+function Lock-RunnerStartup {
+    $saved = @{}
+    if (Test-Path $StartTypes) {
+        foreach ($entry in (Get-Content -Raw -Path $StartTypes | ConvertFrom-Json).PSObject.Properties) { $saved[$entry.Name] = [string]$entry.Value }
+    }
+    $hold = @()
+    foreach ($name in Get-RunnerServiceNames) {
+        $type = Get-StartType $name
+        if (@('auto', 'delayed-auto') -contains $type) {
+            if (-not $saved.ContainsKey($name)) { $saved[$name] = $type }
+            $hold += $name
+        }
+    }
+    if ($saved.Count -eq 0) { return }
+    $temp = $StartTypes + '.tmp'
+    [IO.File]::WriteAllText($temp, ($saved | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -Path $temp -Destination $StartTypes
+    foreach ($name in $hold) {
+        $problem = Set-StartType $name 'demand'
+        if ($problem) {
+            $restored = Unlock-RunnerStartup
+            if ($restored) { $problem = '{0}; {1}' -f $problem, $restored }
+            throw $problem
+        }
+        Write-Log ('Runner service {0} set to manual start until servicing finishes (was {1})' -f $name, $saved[$name])
+    }
+}
+
+# Puts back the start types Lock-RunnerStartup saved. Returns $null once they
+# are all back, otherwise the problem; the saved types are then kept for the
+# next attempt.
+function Unlock-RunnerStartup {
+    if (-not (Test-Path $StartTypes)) { return $null }
+    $problems = @()
+    foreach ($entry in (Get-Content -Raw -Path $StartTypes | ConvertFrom-Json).PSObject.Properties) {
+        $current = Get-StartType $entry.Name
+        if (-not $current) { Write-Log ('Runner service {0} no longer exists; not restoring its start type' -f $entry.Name); continue }
+        if ($current -eq [string]$entry.Value) { continue }
+        $problem = Set-StartType $entry.Name ([string]$entry.Value)
+        if ($problem) { $problems += $problem; continue }
+        Write-Log ('Runner service {0} start type restored to {1}' -f $entry.Name, $entry.Value)
+    }
+    if ($problems.Count -gt 0) { return ($problems -join '; ') }
+    Remove-Item -Force -Path $StartTypes
+    return $null
 }
 
 function Get-DiagFiles {
@@ -250,12 +330,13 @@ function Test-RunnerStopped {
 # the listener is suspended, so it can neither dispatch nor acquire a job, and
 # the runner is checked again. A worker, or a message the listener logged since
 # the first check, means a job raced in: the listener is resumed untouched.
-# Otherwise every runner service is told to stop, the suspended listeners are
-# killed so the services do not wait on them, and drain returns $true only once
-# no runner service, listener or worker is left for three checks 5 seconds
-# apart. A service that cannot be stopped, or a runner still running 7 minutes
-# later, throws: the run then fails before anything is installed and the runner
-# is brought back.
+# Otherwise automatically started runner services are switched to manual start
+# (see Lock-RunnerStartup), every runner service is told to stop, the suspended
+# listeners are killed so the services do not wait on them, and drain returns
+# $true only once no runner service, listener or worker is left for three
+# checks 5 seconds apart. A start type that cannot be changed, a service that
+# cannot be stopped, or a runner still running 7 minutes later, throws: the run
+# then fails before anything is installed and the runner is brought back.
 function Invoke-Drain {
     $snapshot = Get-DiagSnapshot
     if (Test-Worker) { return $false }
@@ -269,6 +350,7 @@ function Invoke-Drain {
         return $false
     }
     $script:DrainSnapshot = Get-DiagSnapshot
+    Lock-RunnerStartup
     $stopping = @()
     foreach ($name in Get-RunnerServiceNames) {
         if (@('Stopped', 'Missing') -notcontains (Get-ServiceState $name)) {
@@ -300,13 +382,24 @@ function Invoke-Drain {
     return $true
 }
 
-# Starts the enabled runner services and waits until a listener logs
+# Puts back the runner services' start types, starts the enabled runner
+# services and waits until a listener logs
 # 'Listening for Jobs' past the snapshot's offsets, so a line an earlier
 # listener wrote never counts. A listener restarted soon after a
 # hard stop can hit a session conflict for a few minutes and exit, so stopped
 # services are started again until the deadline. Returns $null when healthy,
 # otherwise the problem.
 function Restore-Runner([hashtable]$Snapshot, [int]$TimeoutMinutes = 20) {
+    $held = Unlock-RunnerStartup
+    $problem = Start-RunnerServices $Snapshot $TimeoutMinutes
+    if ($held) {
+        if ($problem) { return ('{0}; {1}' -f $problem, $held) }
+        return $held
+    }
+    return $problem
+}
+
+function Start-RunnerServices([hashtable]$Snapshot, [int]$TimeoutMinutes) {
     $names = @(Get-RunnerServiceNames | Where-Object { -not (Test-ServiceDisabled $_) })
     if ($names.Count -eq 0) { return 'no enabled runner service on this instance' }
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
@@ -338,9 +431,72 @@ function Restore-Runner([hashtable]$Snapshot, [int]$TimeoutMinutes = 20) {
 }
 
 function Test-RebootPending {
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { return $true }
+    foreach ($key in @('RebootPending', 'RebootInProgress', 'PackagesPending')) {
+        if (Test-Path ('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\' + $key)) { return $true }
+    }
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { return $true }
     return [bool](New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+}
+
+# What still holds Windows servicing open since $Since: a restart flag, or a
+# package whose latest Setup log servicing event is 'initiating changes' (1) or
+# 'a reboot is necessary' (4) rather than a finished (2) or failed (3) change.
+# Some updates need a second restart that Windows starts on its own after
+# boot, while none of the restart flags is set yet; their packages still show
+# event 4. A state that cannot be read counts as pending.
+function Get-ServicingState([datetime]$Since) {
+    $pending = @()
+    $failed = @()
+    try {
+        if (Test-RebootPending) { $pending += 'a Windows restart flag is set' }
+    } catch {
+        $pending += ('restart flags unreadable: {0}' -f $_.Exception.Message)
+    }
+    $records = @()
+    try {
+        $records = @(Get-WinEvent -ErrorAction Stop -FilterHashtable @{ LogName = 'Setup'; ProviderName = 'Microsoft-Windows-Servicing'; Id = 1, 2, 3, 4; StartTime = $Since.ToLocalTime() })
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $pending += ('Setup log unreadable: {0}' -f $_.Exception.Message) }
+    }
+    $last = @{}
+    foreach ($record in @($records | Sort-Object RecordId)) { $last[[string]$record.Properties[0].Value] = [int]$record.Id }
+    foreach ($package in @($last.Keys | Sort-Object)) {
+        switch ($last[$package]) {
+            1 { $pending += ('{0} is being changed' -f $package) }
+            3 { $failed += $package }
+            4 { $pending += ('{0} needs a restart' -f $package) }
+        }
+    }
+    return @{ pending = ($pending -join ', '); failed = ($failed -join ', ') }
+}
+
+# Waits up to $SettleMinutes for Windows servicing to report nothing pending in
+# three checks 20 seconds apart, and returns the last state seen.
+function Wait-ServicingSettled([datetime]$Since) {
+    $deadline = (Get-Date).AddMinutes($SettleMinutes)
+    $clear = 0
+    $logged = $null
+    while ($true) {
+        $state = Get-ServicingState $Since
+        if ($state.pending) {
+            $clear = 0
+            if ($state.pending -ne $logged) {
+                Write-Log ('Windows servicing has not finished: {0}' -f $state.pending)
+                $logged = $state.pending
+            }
+        } else {
+            $clear++
+            if ($clear -ge 3) { return $state }
+        }
+        if ((Get-Date) -gt $deadline) { return $state }
+        Start-Sleep -Seconds 20
+    }
+}
+
+function Write-RebootMarker([hashtable]$Marker) {
+    $temp = $RebootMarker + '.tmp'
+    [IO.File]::WriteAllText($temp, ($Marker | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -Path $temp -Destination $RebootMarker
 }
 
 function Get-UpdateInfo($Update) {
@@ -422,7 +578,8 @@ function Invoke-Run {
     }
 
     $status = Get-Status
-    Set-Status @{ last_run_start = (Get-Now); last_run_end = $null; last_result = 'running'; last_error = $null; updates = @() }
+    $runStart = Get-Now
+    Set-Status @{ last_run_start = $runStart; last_run_end = $null; last_result = 'running'; last_error = $null; updates = @() }
     $results = @()
     $drained = $false
     $runSucceeded = $false
@@ -520,12 +677,14 @@ function Invoke-Run {
         $errorText = $null
         if ($failed) { $errorText = 'one or more updates did not install; see updates' }
         if ($installRebootRequired -or (Test-RebootPending)) {
-            $marker = @{ requested_at = (Get-Now); install_ok = (-not $failed); error = $errorText; diag_offsets = $script:DrainSnapshot }
-            [IO.File]::WriteAllText($RebootMarker, ($marker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+            $marker = @{ requested_at = (Get-Now); install_ok = (-not $failed); error = $errorText; diag_offsets = $script:DrainSnapshot; servicing_since = $runStart; reboots = 1 }
+            Write-RebootMarker $marker
             Set-Status @{ last_result = 'reboot_pending'; last_error = $errorText; updates = $results; reboot_requested = (Get-Now); consecutive_deferrals = 0 }
             Write-Log 'Rebooting in 60 seconds to finish servicing; the runner restarts after boot'
             $output = Invoke-Capture (Join-Path $System32 'shutdown.exe') @('/r', '/t', '60', '/d', 'p:2:17', '/c', 'gh-runner OS servicing')
-            if ($LASTEXITCODE -ne 0) {
+            if ($LASTEXITCODE -eq $ShutdownScheduled) {
+                Write-Log 'A restart is already scheduled; it finishes servicing'
+            } elseif ($LASTEXITCODE -ne 0) {
                 Remove-Item -Force -Path $RebootMarker
                 throw ('could not schedule the servicing reboot (shutdown.exe {0}): {1}' -f $LASTEXITCODE, $output.Trim())
             }
@@ -553,8 +712,13 @@ function Invoke-Run {
         $exitCode = 1
     } finally {
         Resume-Listeners
-        if (-not $script:Rebooting -and ($drained -or $script:StoppedServices.Count -gt 0)) {
-            $problem = Restore-Runner $script:DrainSnapshot
+        if (-not $script:Rebooting) {
+            $problem = $null
+            if ($drained -or $script:StoppedServices.Count -gt 0) {
+                $problem = Restore-Runner $script:DrainSnapshot
+            } elseif (Test-Path $StartTypes) {
+                $problem = Unlock-RunnerStartup
+            }
             if ($problem) {
                 Write-Log ('Runner did not come back: {0}' -f $problem)
                 Set-Status @{ last_result = 'failed'; last_error = $problem }
@@ -585,6 +749,49 @@ function Invoke-Verify {
             if (((Get-Date).ToUniversalTime() - $requested).TotalMinutes -lt 15) { Write-Log 'The servicing reboot is pending'; return 0 }
             $runErrors += 'the servicing reboot did not happen'
         }
+        $since = $requested.AddHours(-6)
+        if ($marker.PSObject.Properties['servicing_since'] -and $marker.servicing_since) { $since = ([datetime]$marker.servicing_since).ToUniversalTime() }
+        $reboots = 1
+        if ($marker.PSObject.Properties['reboots'] -and $marker.reboots) { $reboots = [int]$marker.reboots }
+
+        # The runner stays stopped, and its services on manual start, until
+        # Windows servicing has finished: an update can need another restart
+        # after the first boot, which Windows may also start on its own.
+        $state = Wait-ServicingSettled $since
+        if ($state.failed) { $runErrors += ('Windows servicing could not change {0}' -f $state.failed) }
+        if ($state.pending) {
+            $values = @{ last_verify = (Get-Now); last_verify_result = 'servicing_pending'; last_verify_error = $state.pending }
+            if ($reboots -ge $MaxReboots) {
+                $message = 'Windows servicing still needs a restart after {0} servicing reboots ({1}); the runner stays stopped until it finishes' -f $reboots, $state.pending
+                Write-Log $message
+                $values['last_result'] = 'failed'
+                $values['last_error'] = $message
+                $values['last_verify_result'] = 'failed'
+                Set-Status $values
+                return 1
+            }
+            $offsets = $null
+            if ($marker.PSObject.Properties['diag_offsets']) { $offsets = $marker.diag_offsets }
+            Write-RebootMarker @{ requested_at = (Get-Now); install_ok = [bool]$marker.install_ok; error = $marker.error; diag_offsets = $offsets; servicing_since = $since.ToString('yyyy-MM-ddTHH:mm:ssZ'); reboots = $reboots + 1 }
+            Write-Log ('Windows servicing still needs a restart ({0}); rebooting in 60 seconds (servicing reboot {1} of at most {2})' -f $state.pending, ($reboots + 1), $MaxReboots)
+            $output = Invoke-Capture (Join-Path $System32 'shutdown.exe') @('/r', '/t', '60', '/d', 'p:2:17', '/c', 'gh-runner OS servicing')
+            if ($LASTEXITCODE -eq $ShutdownScheduled) {
+                Write-Log 'A restart is already scheduled; the runner stays stopped until it is done'
+            } elseif ($LASTEXITCODE -ne 0) {
+                $message = 'could not schedule another servicing reboot (shutdown.exe {0}): {1}; the runner stays stopped' -f $LASTEXITCODE, $output.Trim()
+                Write-Log $message
+                $values['last_result'] = 'failed'
+                $values['last_error'] = $message
+                $values['last_verify_result'] = 'failed'
+                Set-Status $values
+                return 1
+            }
+            $values['last_result'] = 'reboot_pending'
+            $values['reboot_requested'] = Get-Now
+            Set-Status $values
+            return 0
+        }
+        Write-Log 'Windows servicing has finished'
     }
 
     $names = Get-RunnerServiceNames
@@ -604,6 +811,8 @@ function Invoke-Verify {
             $snapshot = Get-DiagSnapshot $bootTime
         }
         $problem = Restore-Runner $snapshot
+    } elseif (Test-Path $StartTypes) {
+        $problem = Unlock-RunnerStartup
     }
     if ($problem) {
         $result = 'failed'
@@ -652,6 +861,8 @@ function Invoke-StatusReport {
     $services = @{}
     foreach ($name in Get-RunnerServiceNames) { $services[$name] = '{0}/{1}' -f (Get-ServiceState $name), (Get-Service -Name $name).StartType }
     $status['runner_services'] = $services
+    if (Test-Path $StartTypes) { $status['held_start_types'] = Get-Content -Raw -Path $StartTypes | ConvertFrom-Json }
+    if (Test-Path $RebootMarker) { $status['reboot_marker'] = Get-Content -Raw -Path $RebootMarker | ConvertFrom-Json }
     if (Test-Path $ScriptPath) { $status['installed_script_sha256'] = (Get-FileHash -Algorithm SHA256 -Path $ScriptPath).Hash.ToLowerInvariant() }
     $status['reboot_pending_now'] = Test-RebootPending
     $live = Get-OsInfo
