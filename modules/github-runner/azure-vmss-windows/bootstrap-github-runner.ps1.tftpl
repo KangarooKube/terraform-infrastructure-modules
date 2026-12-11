@@ -24,6 +24,7 @@ $InstallRustup  = [bool]::Parse('${install_rustup}')
 $RustToolchain  = '${rust_toolchain}'
 $JobCleanup     = [bool]::Parse('${job_cleanup_enabled}')
 $ExtraScriptB64 = '${extra_bootstrap_script_b64}'
+$ServicingScriptGzB64 = '${os_servicing_script_gz_b64}'
 
 $StateDir    = 'C:\gh-runner'
 $HookDir     = 'C:\gh-runner\hooks'
@@ -31,6 +32,7 @@ $DownloadDir = 'C:\gh-runner\downloads'
 $LogFile     = 'C:\gh-runner\bootstrap.log'
 $ReadyFile   = 'C:\gh-runner\ready'
 $FingerprintFile = 'C:\gh-runner\registration.fingerprint'
+$ServicingScript = 'C:\gh-runner\servicing\gh-runner-servicing.ps1'
 $RunnerHome  = 'C:\actions-runner'
 $GitRoot     = 'C:\Program Files\Git'
 $PwshDir     = 'C:\Program Files\PowerShell\7'
@@ -445,11 +447,31 @@ function Disable-RunnerServices {
     }
 }
 
+# Installs the idle-gated OS servicing (modules/github-runner/os-servicing). A
+# failure is logged rather than failing the bootstrap, so the runner still comes up.
+function Install-OsServicing {
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ServicingScript) | Out-Null
+        $compressed = New-Object System.IO.MemoryStream(, [Convert]::FromBase64String($ServicingScriptGzB64))
+        $gzip = New-Object System.IO.Compression.GZipStream($compressed, [IO.Compression.CompressionMode]::Decompress)
+        $plain = New-Object System.IO.MemoryStream
+        $gzip.CopyTo($plain)
+        $gzip.Dispose()
+        [IO.File]::WriteAllBytes($ServicingScript, $plain.ToArray())
+        $output = Invoke-Capture (Join-Path $System32 'WindowsPowerShell\v1.0\powershell.exe') @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ServicingScript, '-Mode', 'install')
+        if ($LASTEXITCODE -ne 0) { throw ('install exited {0}: {1}' -f $LASTEXITCODE, $output.Trim()) }
+        Write-Log 'OS servicing installed'
+    } catch {
+        Write-Log ('OS servicing was not installed; the runner is unaffected: {0}' -f $_.Exception.Message)
+    }
+}
+
 try {
     Write-Log ('Bootstrap starting: runner {0} for {1} on {2}' -f $RunnerVersion, $GithubRepo, $env:COMPUTERNAME)
     if (Test-BootstrapCurrent) {
         Write-Log 'Runner already registered and bootstrapped by this script'
         Start-RunnerService
+        Install-OsServicing
         exit 0
     }
     Remove-Item -Force -ErrorAction SilentlyContinue $ReadyFile, $FingerprintFile
@@ -463,6 +485,7 @@ try {
     if ($InstallMsvc) { Install-MsvcBuildTools }
     if ($InstallRustup) { Install-Rustup }
     Invoke-ExtraBootstrap
+    Install-OsServicing
     Write-RunnerEnv (Get-RunnerPath)
     Set-Content -Path $ReadyFile -Value (Get-Date -Format o) -Encoding ASCII
 

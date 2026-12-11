@@ -175,3 +175,14 @@ variable "health_extension" {
     error_message = "health_extension.request_path is required when protocol is http or https."
   }
 }
+
+variable "os_servicing" {
+  description = "Idle-gated OS security servicing (modules/github-runner/os-servicing). Each day at start_time (UTC) the instance waits up to max_wait_minutes for the runner to go idle, takes it off the queue, installs pending security updates with unattended-upgrade, reboots only when an update needs it and brings the runner back; an hourly and at-boot health check restarts a stopped runner. Set enabled = false to remove it."
+  type = object({
+    enabled          = optional(bool, true)
+    start_time       = optional(string, "03:00")
+    max_wait_minutes = optional(number, 240)
+  })
+  default  = {}
+  nullable = false
+}

@@ -20,6 +20,13 @@ resource "random_string" "suffix" {
   numeric = true
 }
 
+module "os_servicing" {
+  source = "../os-servicing"
+
+  os       = "linux"
+  settings = var.os_servicing
+}
+
 locals {
   name_suffix           = random_string.suffix.result
   vnet_name             = "${var.name_prefix}-vnet"
@@ -43,6 +50,7 @@ locals {
     job_cleanup_enabled        = var.job_cleanup_enabled
     bootstrap_script_b64       = base64encode(local.bootstrap_script)
     extra_bootstrap_script_b64 = var.extra_bootstrap_script == "" ? "" : base64encode(var.extra_bootstrap_script)
+    os_servicing_script_gz_b64 = module.os_servicing.script_gzip_base64
   })
 
   # The `hybrid-vm-migration-publicip-mustbefirstpartytagged` policy denies

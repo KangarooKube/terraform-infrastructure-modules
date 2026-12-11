@@ -16,6 +16,11 @@ write_files:
     owner: root:root
     encoding: b64
     content: ${bootstrap_script_b64}
+  - path: /opt/gh-runner/gh-runner-servicing.sh
+    permissions: "0755"
+    owner: root:root
+    encoding: gz+b64
+    content: ${os_servicing_script_gz_b64}
 %{ if extra_bootstrap_script_b64 != "" ~}
   - path: /opt/gh-runner/extra-bootstrap.sh
     permissions: "0700"
@@ -50,3 +55,4 @@ runcmd:
   - [systemctl, daemon-reload]
   - [systemctl, enable, gh-runner-bootstrap.service]
   - [systemctl, start, "--no-block", gh-runner-bootstrap.service]
+  - [/bin/bash, /opt/gh-runner/gh-runner-servicing.sh, install]

@@ -127,3 +127,13 @@ output "tunnel_via_bastion_hint" {
     azurerm_bastion_host.this.name,
   )
 }
+
+output "os_servicing_installer" {
+  description = "Secret-free bash installer that installs or updates the OS servicing on an existing instance without reimaging it or touching the runner registration. Run it as root, e.g. `az vmss run-command invoke --command-id RunShellScript --scripts @installer.sh`."
+  value       = module.os_servicing.installer
+}
+
+output "os_servicing_script_sha256" {
+  description = "SHA-256 of the servicing script; compare with installed_script_sha256 from `/opt/gh-runner/gh-runner-servicing.sh status`."
+  value       = module.os_servicing.script_sha256
+}

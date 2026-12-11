@@ -1,0 +1,642 @@
+#!/bin/bash
+# Rendered by Terraform (modules/github-runner/os-servicing). Idle-gated OS
+# security servicing for a self-hosted GitHub runner, run as root:
+#   install  write the servicing and health timers and stop ungated apt upgrades
+#   run      install pending security updates once the runner is idle, reboot only
+#            if an update needs it, and bring the runner back
+#   verify   restart a stopped runner and confirm it is listening for jobs
+#   status   print the servicing status as JSON
+# It never registers or removes the runner, so it needs no GitHub token.
+# shellcheck disable=SC1091,SC2016
+set -euo pipefail
+
+MODE="$${1:-status}"
+ENABLED="${enabled}"
+START_TIME="${start_time}"
+MAX_WAIT_MINUTES="${max_wait_minutes}"
+
+SCRIPT_PATH=/opt/gh-runner/gh-runner-servicing.sh
+STATE_DIR=/var/lib/gh-runner/servicing
+STATUS_FILE=$STATE_DIR/status.json
+REBOOT_MARKER=$STATE_DIR/reboot-pending
+DIAG_OFFSETS=$STATE_DIR/diag-offsets
+LOG_FILE=/var/log/gh-runner-servicing.log
+LOCK_FILE=/run/gh-runner-servicing.lock
+APT_OVERRIDE=/etc/apt/apt.conf.d/99gh-runner-servicing
+UNIT_DIR=/etc/systemd/system
+RUN_UNIT=gh-runner-servicing
+VERIFY_UNIT=gh-runner-servicing-verify
+JOB_MARKERS='received|acknowledging runner request|running job'
+
+FROZEN=()
+DRAINED=false
+DRAIN_ERROR=
+REBOOTING=false
+RUN_RESULT=
+HEALTH_ERROR=
+declare -A SNAP=()
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+log() {
+  local line
+  line="$(now) [$MODE] $*"
+  echo "$line"
+  echo "$line" >>"$LOG_FILE"
+}
+
+# status write|print|get FILE [key=value...]: a json: prefix stores raw JSON and
+# the literal null clears a key.
+status() {
+  python3 - "$@" <<'PY'
+import datetime, json, os, sys
+action, path = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    data = {}
+if action == "get":
+    value = data.get(sys.argv[3])
+    print("" if value is None else value)
+    sys.exit(0)
+for arg in sys.argv[3:]:
+    key, _, value = arg.partition("=")
+    if value.startswith("json:"):
+        data[key] = json.loads(value[5:])
+    elif value == "null":
+        data[key] = None
+    else:
+        data[key] = value
+if action == "print":
+    print(json.dumps(data, indent=2, sort_keys=True))
+    sys.exit(0)
+data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2, sort_keys=True)
+os.replace(tmp, path)
+PY
+}
+
+set_status() { status write "$STATUS_FILE" "$@"; }
+get_status() { status get "$STATUS_FILE" "$1"; }
+
+json_list() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+
+boot_epoch() { awk '/^btime/ {print $2}' /proc/stat; }
+
+os_info() {
+  local latest reboot=false pkgs=()
+  latest=$(find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' 2>/dev/null | sed 's/^vmlinuz-//' | sort -V | tail -n 1) || true
+  [ -f /var/run/reboot-required ] && reboot=true
+  mapfile -t pkgs < <(sort -u /var/run/reboot-required.pkgs 2>/dev/null || true)
+  OS_INFO=(
+    "os_release=$(. /etc/os-release && echo "$PRETTY_NAME")"
+    "kernel_running=$(uname -r)"
+    "kernel_latest_installed=$latest"
+    "reboot_required=json:$reboot"
+    "reboot_required_packages=json:$(json_list "$${pkgs[@]}")"
+    "last_boot=$(date -u -d "@$(boot_epoch)" +%Y-%m-%dT%H:%M:%SZ)"
+  )
+}
+
+take_lock() {
+  exec 9>"$LOCK_FILE"
+  flock -w "$${1:-0}" 9
+}
+
+# A new instance is still bootstrapping (this module's oneshot, or a consumer's
+# own cloud-init runcmd); leave its runner alone until that finishes.
+bootstrap_running() {
+  local unit
+  for unit in gh-runner-bootstrap.service cloud-final.service; do
+    [ "$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)" = activating ] && return 0
+  done
+  return 1
+}
+
+runner_units() {
+  systemctl list-unit-files --type=service --no-legend 'actions.runner.*' 2>/dev/null | awk '{print $1}' || true
+}
+
+unit_enabled() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = enabled ]; }
+
+runner_diag_dirs() {
+  local unit dir
+  for unit in $(runner_units); do
+    dir=$(systemctl show -p WorkingDirectory --value "$unit" 2>/dev/null || true)
+    if [ -z "$dir" ]; then
+      dir=$(systemctl show -p ExecStart --value "$unit" 2>/dev/null | sed -n 's|.*path=\([^ ;]*\)/runsvc.sh.*|\1|p' || true)
+    fi
+    if [ -n "$dir" ]; then echo "$dir/_diag"; fi
+  done | sort -u
+}
+
+diag_files() {
+  local dir
+  for dir in $(runner_diag_dirs); do
+    find "$dir" -maxdepth 1 -name 'Runner_*.log' 2>/dev/null || true
+  done
+}
+
+# Records the size of each runner diag log (only those last written at or
+# before the given epoch, when one is given); diag_since then prints only what
+# was logged after it. Logs not in the snapshot are read whole.
+snapshot_diag() {
+  local cutoff=$${1:-} file
+  SNAP=()
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    if [ -z "$cutoff" ] || [ "$(stat -c %Y "$file")" -le "$cutoff" ]; then SNAP["$file"]=$(stat -c %s "$file"); fi
+  done < <(diag_files)
+}
+
+diag_since() {
+  local file size offset
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    offset=$${SNAP["$file"]:-0}
+    size=$(stat -c %s "$file" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$offset" ]; then tail -c +"$((offset + 1))" "$file" 2>/dev/null || true; fi
+  done < <(diag_files)
+}
+
+# Keeps the drain snapshot across the servicing reboot, so the verify after boot
+# reads only what the runner logged after it was stopped.
+save_snapshot() {
+  local file
+  for file in "$${!SNAP[@]}"; do printf '%s\t%s\n' "$${SNAP[$file]}" "$file"; done >"$DIAG_OFFSETS"
+}
+
+load_snapshot() {
+  local size file
+  SNAP=()
+  while IFS=$'\t' read -r size file; do
+    if [ -n "$file" ]; then SNAP["$file"]=$size; fi
+  done <"$DIAG_OFFSETS"
+}
+
+worker_running() { pgrep -x Runner.Worker >/dev/null; }
+
+freeze_listeners() {
+  local pid
+  for pid in $(pgrep -x Runner.Listener || true); do
+    if kill -STOP "$pid" 2>/dev/null; then FROZEN+=("$pid"); fi
+  done
+}
+
+thaw_listeners() {
+  local pid
+  for pid in "$${FROZEN[@]}"; do kill -CONT "$pid" 2>/dev/null || true; done
+  FROZEN=()
+}
+
+resume_orphaned_listeners() {
+  local pid
+  for pid in $(pgrep -x Runner.Listener || true); do
+    if [ "$(ps -o stat= -p "$pid" 2>/dev/null | cut -c1)" = T ]; then
+      log "Resuming Runner.Listener $pid left stopped by an interrupted servicing run"
+      kill -CONT "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
+runner_state() {
+  local unit out=''
+  for unit in $(runner_units); do out+="$unit=$(systemctl is-active "$unit" 2>/dev/null || true) "; done
+  echo "$${out}listeners=[$(pgrep -d' ' -x Runner.Listener || true)] workers=[$(pgrep -d' ' -x Runner.Worker || true)]"
+}
+
+runner_stopped() {
+  local unit
+  for unit in $(runner_units); do
+    case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
+      active | activating | reloading | deactivating) return 1 ;;
+    esac
+  done
+  ! pgrep -x Runner.Listener >/dev/null && ! worker_running
+}
+
+# Takes the runner off the queue without touching a job: after two idle checks
+# the listener is stopped with SIGSTOP, so it can neither dispatch nor acquire a
+# job, and the runner is checked again. A worker, or job traffic logged since
+# the first check, means a job raced in: the listener is resumed untouched and
+# drain returns 1. Otherwise every runner service is told to stop, the frozen
+# listeners are killed (the runner unit's KillMode=process would otherwise wait
+# 5 minutes on them), and drain returns 0 only once no runner service, listener
+# or worker is left for three checks 5 seconds apart, longer than the runner
+# service's 5 second listener relaunch. A refused stop or a respawned listener
+# returns 2; the caller must then restore the runner and not patch.
+drain() {
+  local text unit pid deadline stable stop_failed=false
+  snapshot_diag
+  if worker_running; then return 1; fi
+  sleep 15
+  if worker_running; then return 1; fi
+  freeze_listeners
+  sleep 3
+  text=$(diag_since)
+  if worker_running || grep -Eiq "$JOB_MARKERS" <<<"$text"; then
+    log 'A job arrived while draining; resuming the runner'
+    thaw_listeners
+    return 1
+  fi
+  DRAINED=true
+  snapshot_diag
+  for unit in $(runner_units); do
+    case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
+      active | activating | reloading)
+        log "Stopping runner service $unit"
+        if ! systemctl stop --no-block "$unit" >>"$LOG_FILE" 2>&1; then
+          log "Could not stop runner service $unit"
+          stop_failed=true
+        fi
+        ;;
+    esac
+  done
+  sleep 2
+  for pid in "$${FROZEN[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
+  FROZEN=()
+  if [ "$stop_failed" = true ]; then
+    DRAIN_ERROR="a runner service refused to stop: $(runner_state)"
+    return 2
+  fi
+  deadline=$(($(date +%s) + 420))
+  stable=0
+  while [ "$stable" -lt 3 ]; do
+    if runner_stopped; then
+      stable=$((stable + 1))
+    else
+      stable=0
+      if [ "$(date +%s)" -gt "$deadline" ]; then
+        DRAIN_ERROR="the runner was still running 7 minutes after stopping it: $(runner_state)"
+        return 2
+      fi
+    fi
+    if [ "$stable" -lt 3 ]; then sleep 5; fi
+  done
+  log "Runner stopped: $(runner_state)"
+  return 0
+}
+
+# Starts the enabled runner services and waits until a listener logs
+# 'Listening for Jobs' past the caller's SNAP offsets, so a line an earlier
+# listener wrote never counts. A listener restarted soon after a hard stop can
+# hit a session conflict for a few minutes and exit, so stopped services are
+# started again until the deadline.
+restore_runner() {
+  local deadline starts=0 unit text units=()
+  for unit in $(runner_units); do
+    if unit_enabled "$unit"; then units+=("$unit"); fi
+  done
+  if [ "$${#units[@]}" -eq 0 ]; then
+    HEALTH_ERROR='no enabled runner service on this instance'
+    return 1
+  fi
+  deadline=$(($(date +%s) + 1200))
+  while true; do
+    if bootstrap_running; then
+      log 'Runner bootstrap is running; leaving the runner to it'
+      return 0
+    fi
+    for unit in "$${units[@]}"; do
+      if ! systemctl is-active --quiet "$unit"; then
+        if [ "$starts" -ge 5 ]; then
+          HEALTH_ERROR="runner service $unit keeps stopping; see its _diag logs"
+          return 1
+        fi
+        starts=$((starts + 1))
+        log "Starting runner service $unit"
+        systemctl reset-failed "$unit" 2>/dev/null || true
+        systemctl start "$unit" || true
+      fi
+    done
+    text=$(diag_since)
+    if grep -q 'reconfigure the runner' <<<"$text"; then
+      HEALTH_ERROR='GitHub no longer knows this runner; reimage the instance with a fresh registration token'
+      return 1
+    fi
+    if grep -q 'Listening for Jobs' <<<"$text"; then
+      log 'Runner is listening for jobs'
+      return 0
+    fi
+    if [ "$(date +%s)" -gt "$deadline" ]; then
+      HEALTH_ERROR='runner did not report Listening for Jobs within 20 minutes'
+      return 1
+    fi
+    sleep 10
+  done
+}
+
+# Security updates unattended-upgrade would install now (its default origins:
+# the -security pockets and ESM).
+security_candidates() {
+  local out
+  if ! out=$(unattended-upgrade --dry-run -v 2>&1); then
+    echo "$out" >>"$LOG_FILE"
+    return 1
+  fi
+  sed -n 's/.*Packages that will be upgraded: //p' <<<"$out" | tr ' ' '\n' | sed '/^$/d' | sort -u
+}
+
+finish_run() {
+  local rc=$?
+  trap - EXIT
+  thaw_listeners
+  if [ "$DRAINED" = true ] && [ "$REBOOTING" = false ]; then
+    if ! restore_runner; then
+      log "Runner did not come back: $HEALTH_ERROR"
+      set_status last_result=failed "last_error=$HEALTH_ERROR"
+      rc=1
+    fi
+  fi
+  if [ "$rc" -eq 0 ] && [ -n "$RUN_RESULT" ]; then
+    set_status "last_result=$RUN_RESULT" last_error=null "last_success=$(now)" consecutive_deferrals=json:0
+  fi
+  if [ "$rc" -ne 0 ] && [ "$(get_status last_result)" = running ]; then
+    set_status last_result=failed "last_error=servicing exited with code $rc; see $LOG_FILE"
+  fi
+  set_status "last_run_end=$(now)"
+  exit "$rc"
+}
+
+do_run() {
+  local candidates remaining reboot=false deadline deferrals drain_rc error='' installed=()
+  if [ "$ENABLED" != true ]; then
+    log 'OS servicing is disabled'
+    return 0
+  fi
+  if bootstrap_running; then
+    log 'Runner bootstrap has not finished; skipping'
+    set_status last_result=skipped 'last_error=runner bootstrap not finished' "last_run_end=$(now)"
+    return 0
+  fi
+  # The hourly health check can hold the lock at the scheduled start; wait it out.
+  if ! take_lock 3600; then
+    log 'Another servicing run is still active after 60 minutes; skipping'
+    set_status last_result=skipped 'last_error=servicing lock busy' "last_run_end=$(now)"
+    return 0
+  fi
+  trap finish_run EXIT
+  trap 'exit 143' TERM INT
+  deferrals=$(get_status consecutive_deferrals)
+  set_status "last_run_start=$(now)" last_run_end=null last_result=running last_error=null 'updates=json:[]'
+
+  log 'Refreshing package lists'
+  if ! apt-get -o DPkg::Lock::Timeout=600 -q update >>"$LOG_FILE" 2>&1; then
+    set_status last_result=failed 'last_error=apt-get update failed'
+    return 1
+  fi
+  if ! candidates=$(security_candidates); then
+    set_status last_result=failed 'last_error=unattended-upgrade --dry-run failed'
+    return 1
+  fi
+  [ -f /var/run/reboot-required ] && reboot=true
+  if [ -z "$candidates" ] && [ "$reboot" = false ]; then
+    log 'No pending security updates'
+    os_info
+    set_status "$${OS_INFO[@]}"
+    RUN_RESULT=no_updates
+    return 0
+  fi
+
+  if [ -n "$candidates" ]; then
+    log "Pending security updates: $(tr '\n' ' ' <<<"$candidates")"
+    log 'Downloading updates before draining the runner'
+    if ! unattended-upgrade --download-only >>"$LOG_FILE" 2>&1; then
+      set_status last_result=failed 'last_error=unattended-upgrade --download-only failed'
+      return 1
+    fi
+  else
+    log 'A reboot is pending from an earlier update'
+  fi
+
+  deadline=$(($(date +%s) + MAX_WAIT_MINUTES * 60))
+  while true; do
+    if drain; then break; else drain_rc=$?; fi
+    if [ "$drain_rc" -ne 1 ]; then
+      log "Could not take the runner offline; not patching: $DRAIN_ERROR"
+      set_status last_result=failed "last_error=could not take the runner offline: $DRAIN_ERROR"
+      return 1
+    fi
+    if [ "$(date +%s)" -gt "$deadline" ]; then
+      log "Runner stayed busy for $MAX_WAIT_MINUTES minutes; deferring to the next window"
+      set_status last_result=deferred 'last_error=runner busy for the whole servicing window' \
+        "consecutive_deferrals=json:$(($${deferrals:-0} + 1))"
+      return 0
+    fi
+    sleep 60
+  done
+  log 'Runner drained'
+
+  if [ -n "$candidates" ]; then
+    log 'Installing security updates'
+    if ! unattended-upgrade -v >>"$LOG_FILE" 2>&1; then error='unattended-upgrade reported a failure'; fi
+    if ! remaining=$(security_candidates); then
+      error='unattended-upgrade --dry-run failed after the upgrade'
+    elif [ -n "$remaining" ]; then
+      error="security updates still pending: $(tr '\n' ' ' <<<"$remaining")"
+    fi
+    mapfile -t installed < <(xargs dpkg-query -W -f='$${Package}=$${Version}\n' <<<"$candidates" 2>/dev/null || true)
+    set_status "updates=json:$(json_list "$${installed[@]}")"
+  fi
+
+  if [ -f /var/run/reboot-required ]; then
+    save_snapshot
+    printf 'requested_epoch=%s\ninstall_ok=%s\nerror=%s\n' "$(date +%s)" "$([ -z "$error" ] && echo true || echo false)" "$error" >"$REBOOT_MARKER"
+    set_status last_result=reboot_pending "last_error=$${error:-null}" "reboot_requested=$(now)" consecutive_deferrals=json:0
+    log "Rebooting in 1 minute to finish servicing; the runner restarts after boot"
+    if ! shutdown -r +1 'gh-runner OS servicing' >>"$LOG_FILE" 2>&1; then
+      rm -f "$REBOOT_MARKER" "$DIAG_OFFSETS"
+      set_status last_result=failed 'last_error=could not schedule the servicing reboot'
+      return 1
+    fi
+    REBOOTING=true
+    return 0
+  fi
+
+  os_info
+  if [ -n "$error" ]; then
+    log "Servicing failed: $error"
+    set_status "$${OS_INFO[@]}" last_result=failed "last_error=$error" consecutive_deferrals=json:0
+    return 1
+  fi
+  set_status "$${OS_INFO[@]}"
+  RUN_RESULT=success
+  return 0
+}
+
+do_verify() {
+  local unit units=() stopped=0 result=healthy problem='' requested=0 install_ok=false run_error='' servicing_failed=false key value
+  if bootstrap_running; then
+    log 'Runner bootstrap is running; leaving the runner to it'
+    return 0
+  fi
+  if ! take_lock; then
+    log 'A servicing run is active'
+    return 0
+  fi
+  resume_orphaned_listeners
+
+  if [ -f "$REBOOT_MARKER" ]; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        requested_epoch) requested=$value ;;
+        install_ok) install_ok=$value ;;
+        error) run_error=$value ;;
+      esac
+    done <"$REBOOT_MARKER"
+    if [ "$requested" -gt "$(boot_epoch)" ]; then
+      if [ $(($(date +%s) - requested)) -lt 900 ]; then
+        log 'The servicing reboot is pending'
+        return 0
+      fi
+      run_error="$${run_error:+$run_error; }the servicing reboot did not happen"
+    fi
+  fi
+
+  for unit in $(runner_units); do
+    units+=("$unit")
+    if unit_enabled "$unit" && ! systemctl is-active --quiet "$unit"; then stopped=$((stopped + 1)); fi
+  done
+  if [ "$${#units[@]}" -eq 0 ]; then
+    problem='no runner service is installed on this instance'
+  elif [ "$stopped" -gt 0 ] || [ -f "$REBOOT_MARKER" ]; then
+    if [ "$stopped" -gt 0 ]; then
+      result=restarted
+      snapshot_diag
+    elif [ -f "$DIAG_OFFSETS" ]; then
+      load_snapshot
+    else
+      snapshot_diag "$(boot_epoch)"
+    fi
+    if ! restore_runner; then problem=$HEALTH_ERROR; fi
+  fi
+  if [ -n "$problem" ]; then
+    result=failed
+    log "Runner is not healthy: $problem"
+  fi
+
+  os_info
+  set_status "$${OS_INFO[@]}" "last_verify=$(now)" "last_verify_result=$result" "last_verify_error=$${problem:-null}"
+  if [ -f "$REBOOT_MARKER" ]; then
+    if [ "$install_ok" = true ] && [ -z "$run_error" ] && [ -z "$problem" ]; then
+      log 'Servicing completed after the reboot'
+      set_status last_result=success last_error=null "last_success=$(now)" "last_run_end=$(now)"
+    else
+      run_error="$${run_error:+$run_error; }$problem"
+      set_status last_result=failed "last_error=$${run_error:-servicing did not complete}" "last_run_end=$(now)"
+      servicing_failed=true
+    fi
+    rm -f "$REBOOT_MARKER" "$DIAG_OFFSETS"
+  fi
+  if [ -n "$problem" ] || [ "$servicing_failed" = true ]; then return 1; fi
+  return 0
+}
+
+# write_unit NAME CONTENT sets UNITS_CHANGED when the file changes.
+write_unit() {
+  if [ "$(cat "$UNIT_DIR/$1" 2>/dev/null || true)" != "$2" ]; then
+    printf '%s\n' "$2" >"$UNIT_DIR/$1"
+    UNITS_CHANGED=true
+  fi
+}
+
+do_install() {
+  local hash schedule
+  install -d -m 0755 /opt/gh-runner
+  if [ "$(readlink -f "$0")" != "$SCRIPT_PATH" ]; then install -m 0755 "$0" "$SCRIPT_PATH"; fi
+  hash=$(sha256sum "$SCRIPT_PATH" | cut -d' ' -f1)
+  schedule="daily $START_TIME UTC, waiting up to $MAX_WAIT_MINUTES minutes for an idle runner"
+  UNITS_CHANGED=false
+  if [ "$ENABLED" = true ]; then
+    write_unit "$RUN_UNIT.service" "[Unit]
+Description=Idle-gated OS security servicing for the GitHub runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $SCRIPT_PATH run
+KillMode=process
+TimeoutStartSec=$((MAX_WAIT_MINUTES + 360))min"
+    write_unit "$RUN_UNIT.timer" "[Unit]
+Description=Daily OS security servicing for the GitHub runner
+
+[Timer]
+OnCalendar=*-*-* $START_TIME:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+    write_unit "$VERIFY_UNIT.service" "[Unit]
+Description=Restart the GitHub runner if it is down and record its health
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $SCRIPT_PATH verify
+TimeoutStartSec=45min"
+    write_unit "$VERIFY_UNIT.timer" "[Unit]
+Description=GitHub runner health check at boot and hourly
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target"
+    # apt-daily-upgrade would install updates mid-job and never reboot;
+    # servicing runs unattended-upgrade itself once the runner is drained.
+    printf 'APT::Periodic::Unattended-Upgrade "0";\n' >"$APT_OVERRIDE"
+    systemctl daemon-reload
+    systemctl enable "$RUN_UNIT.timer" "$VERIFY_UNIT.timer"
+    if [ "$UNITS_CHANGED" = true ]; then
+      systemctl restart "$RUN_UNIT.timer" "$VERIFY_UNIT.timer"
+    else
+      systemctl start "$RUN_UNIT.timer" "$VERIFY_UNIT.timer"
+    fi
+  else
+    systemctl disable --now "$RUN_UNIT.timer" "$VERIFY_UNIT.timer" 2>/dev/null || true
+    rm -f "$UNIT_DIR/$RUN_UNIT.service" "$UNIT_DIR/$RUN_UNIT.timer" "$UNIT_DIR/$VERIFY_UNIT.service" "$UNIT_DIR/$VERIFY_UNIT.timer" "$APT_OVERRIDE"
+    systemctl daemon-reload
+    schedule=disabled
+  fi
+  os_info
+  set_status "$${OS_INFO[@]}" "enabled=json:$ENABLED" "script_sha256=$hash" "installed_at=$(now)" "schedule=$schedule" \
+    "unattended_upgrade_periodic=$(apt-config dump APT::Periodic::Unattended-Upgrade | sed -n 's/.*"\(.*\)";/\1/p')"
+  log "OS servicing installed: enabled=$ENABLED, $schedule, script sha256 $hash"
+}
+
+do_status() {
+  local unit services=() hash=
+  for unit in $(runner_units); do
+    services+=("$unit=$(systemctl is-active "$unit" 2>/dev/null || true)/$(systemctl is-enabled "$unit" 2>/dev/null || true)")
+  done
+  if [ -f "$SCRIPT_PATH" ]; then hash=$(sha256sum "$SCRIPT_PATH" | cut -d' ' -f1); fi
+  os_info
+  status print "$STATUS_FILE" "$${OS_INFO[@]}" \
+    "runner_services=json:$(json_list "$${services[@]}")" \
+    "installed_script_sha256=$hash" \
+    "run_timer_next=$(systemctl show -p NextElapseUSecRealtime --value "$RUN_UNIT.timer" 2>/dev/null || true)" \
+    "run_timer_last=$(systemctl show -p LastTriggerUSec --value "$RUN_UNIT.timer" 2>/dev/null || true)" \
+    "run_unit_result=$(systemctl show -p Result --value "$RUN_UNIT.service" 2>/dev/null || true)" \
+    "verify_timer_last=$(systemctl show -p LastTriggerUSec --value "$VERIFY_UNIT.timer" 2>/dev/null || true)" \
+    "verify_unit_result=$(systemctl show -p Result --value "$VERIFY_UNIT.service" 2>/dev/null || true)"
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo 'gh-runner-servicing must run as root' >&2
+  exit 1
+fi
+install -d -m 0755 "$STATE_DIR"
+case "$MODE" in
+  install) do_install ;;
+  run) do_run ;;
+  verify) do_verify ;;
+  status) do_status ;;
+  *)
+    echo "usage: $0 install|run|verify|status" >&2
+    exit 2
+    ;;
+esac

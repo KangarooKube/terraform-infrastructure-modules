@@ -45,6 +45,7 @@ workflows written for GitHub-hosted `windows-2025` runners implicitly rely on:
   x64/x86 and the Windows SDK) via `install_msvc_build_tools`, and rustup at
   machine scope with `rust_toolchain` as the default via `install_rustup`.
 - Optional `extra_bootstrap_script`.
+- [OS servicing](#os-servicing) (`os_servicing`, default on).
 
 `curl.exe` and `tar.exe` ship with Windows Server 2025. Node.js and .NET are
 expected to come from `actions/setup-node` and `actions/setup-dotnet`, which
@@ -164,14 +165,51 @@ Full list in [`vars.tf`](./vars.tf):
 | `rust_toolchain` | `stable` | For example `1.90.0`. |
 | `extra_bootstrap_script` | `""` | PowerShell run as SYSTEM after the tools, before jobs are released. Must be idempotent and secret-free. |
 | `job_cleanup_enabled` | `true` | See [Job cleanup](#job-cleanup). |
+| `os_servicing` | `{ enabled = true, start_time = "03:00", max_wait_minutes = 240 }` | Idle-gated OS security servicing, see [OS servicing](#os-servicing). |
 
 ## Outputs
 
 `resource_group_name`, `location`, `vnet_name`, `subnet_id`, `nsg_id`,
 `vmss_name`, `vmss_resource_id`, `bastion_name`, `bastion_resource_id`
 (standalone only, otherwise `null`), `bastion_public_ip_address` (standalone
-only), `admin_username`, `admin_password` (sensitive), and
-`rdp_tunnel_via_bastion_hint`.
+only), `admin_username`, `admin_password` (sensitive),
+`rdp_tunnel_via_bastion_hint`, `os_servicing_installer` (secret-free installer
+for existing instances) and `os_servicing_script_sha256`.
+
+## OS servicing
+
+The module keeps `enable_automatic_updates = false` so Windows Update never
+reboots an instance mid-job, and `version = "latest"` only picks a newer image
+on create or reimage. Long-lived runners therefore patch themselves in place
+through the [`os-servicing`](../os-servicing/) module:
+
+- The bootstrap installs `C:\gh-runner\servicing\gh-runner-servicing.ps1` and
+  two SYSTEM scheduled tasks. Each day at `os_servicing.start_time` (UTC)
+  `gh-runner-servicing` downloads pending security, critical and rollup
+  updates (including .NET Framework cumulative updates), waits up to
+  `max_wait_minutes` for the runner to go idle, takes it off the queue
+  without touching a job, installs the updates, reboots only if one needs it
+  and brings the runner back. `gh-runner-servicing-verify` runs at startup and
+  hourly and restarts a stopped runner.
+- No new extension is added and the runner registration is never touched, so
+  no GitHub credential is stored on the instance.
+
+`custom_data` only reaches an instance when it is created or reimaged. To
+service existing instances, run the `os_servicing_installer` output on each
+one, canary first:
+
+```bash
+terraform output -raw os_servicing_installer >installer.ps1
+az vmss run-command invoke -g <rg> -n <vmss> --instance-id <id> \
+  --command-id RunPowerShellScript --scripts @installer.ps1
+az vmss run-command invoke -g <rg> -n <vmss> --instance-id <id> \
+  --command-id RunPowerShellScript \
+  --scripts '& C:\gh-runner\servicing\gh-runner-servicing.ps1 -Mode status'
+```
+
+To install without touching this module's state, render the installer
+standalone as described in the [`os-servicing` README](../os-servicing/README.md#install-on-existing-instances-without-an-apply).
+Status, recovery and failure handling are described there too.
 
 ## Example
 
