@@ -38,7 +38,7 @@ $UpdateCategories = @(
 
 $script:Frozen = @()
 $script:StoppedServices = @()
-$script:DrainTime = $null
+$script:DrainSnapshot = $null
 $script:Rebooting = $false
 
 function Get-Now { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
@@ -102,10 +102,10 @@ function Invoke-Capture([string]$FilePath, [string[]]$ArgumentList = @()) {
 
 # Held for the whole run so the health task never restarts a runner that
 # servicing stopped on purpose. A run killed mid-way abandons it, which frees it.
-function Enter-ServicingLock {
+function Enter-ServicingLock([int]$TimeoutSeconds = 0) {
     $script:Mutex = New-Object System.Threading.Mutex($false, 'Global\gh-runner-servicing')
     try {
-        return $script:Mutex.WaitOne(0)
+        return $script:Mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))
     } catch [System.Threading.AbandonedMutexException] {
         return $true
     }
@@ -142,9 +142,10 @@ function Get-DiagFiles {
     }
 }
 
-# Records the length of each runner diag log last written at or before $Cutoff;
-# Get-DiagSince then returns only what was logged after it.
-function Get-DiagSnapshot([datetime]$Cutoff) {
+# Records the length of each runner diag log (only those last written at or
+# before $Cutoff, when one is given); Get-DiagSince then returns only what was
+# logged after it. Logs not in the snapshot are read whole.
+function Get-DiagSnapshot([datetime]$Cutoff = [datetime]::MaxValue) {
     $snapshot = @{}
     foreach ($file in @(Get-DiagFiles)) {
         if ($file.LastWriteTime -le $Cutoff) { $snapshot[$file.FullName] = $file.Length }
@@ -251,7 +252,7 @@ function Test-RunnerStopped {
 # later, throws: the run then fails before anything is installed and the runner
 # is brought back.
 function Invoke-Drain {
-    $snapshot = Get-DiagSnapshot ([datetime]::MaxValue)
+    $snapshot = Get-DiagSnapshot
     if (Test-Worker) { return $false }
     Start-Sleep -Seconds 15
     if (Test-Worker) { return $false }
@@ -262,7 +263,7 @@ function Invoke-Drain {
         Resume-Listeners
         return $false
     }
-    $script:DrainTime = Get-Date
+    $script:DrainSnapshot = Get-DiagSnapshot
     $stopping = @()
     foreach ($name in Get-RunnerServiceNames) {
         if (@('Stopped', 'Missing') -notcontains (Get-ServiceState $name)) {
@@ -295,7 +296,8 @@ function Invoke-Drain {
 }
 
 # Starts the enabled runner services and waits until a listener logs
-# 'Listening for Jobs' after the snapshot. A listener restarted soon after a
+# 'Listening for Jobs' past the snapshot's offsets, so a line an earlier
+# listener wrote never counts. A listener restarted soon after a
 # hard stop can hit a session conflict for a few minutes and exit, so stopped
 # services are started again until the deadline. Returns $null when healthy,
 # otherwise the problem.
@@ -407,7 +409,12 @@ function Invoke-Run {
         Set-Status @{ last_result = 'skipped'; last_error = 'runner bootstrap not finished'; last_run_end = (Get-Now) }
         return 0
     }
-    if (-not (Enter-ServicingLock)) { Write-Log 'Another servicing run is active'; return 0 }
+    # The hourly health check can hold the lock at the scheduled start; wait it out.
+    if (-not (Enter-ServicingLock 3600)) {
+        Write-Log 'Another servicing run is still active after 60 minutes; skipping'
+        Set-Status @{ last_result = 'skipped'; last_error = 'servicing lock busy'; last_run_end = (Get-Now) }
+        return 0
+    }
 
     $status = Get-Status
     Set-Status @{ last_run_start = (Get-Now); last_run_end = $null; last_result = 'running'; last_error = $null; updates = @() }
@@ -508,7 +515,7 @@ function Invoke-Run {
         $errorText = $null
         if ($failed) { $errorText = 'one or more updates did not install; see updates' }
         if ($installRebootRequired -or (Test-RebootPending)) {
-            $marker = @{ requested_at = (Get-Now); install_ok = (-not $failed); error = $errorText }
+            $marker = @{ requested_at = (Get-Now); install_ok = (-not $failed); error = $errorText; diag_offsets = $script:DrainSnapshot }
             [IO.File]::WriteAllText($RebootMarker, ($marker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
             Set-Status @{ last_result = 'reboot_pending'; last_error = $errorText; updates = $results; reboot_requested = (Get-Now); consecutive_deferrals = 0 }
             Write-Log 'Rebooting in 60 seconds to finish servicing; the runner restarts after boot'
@@ -542,7 +549,7 @@ function Invoke-Run {
     } finally {
         Resume-Listeners
         if (-not $script:Rebooting -and ($drained -or $script:StoppedServices.Count -gt 0)) {
-            $problem = Restore-Runner (Get-DiagSnapshot $script:DrainTime)
+            $problem = Restore-Runner $script:DrainSnapshot
             if ($problem) {
                 Write-Log ('Runner did not come back: {0}' -f $problem)
                 Set-Status @{ last_result = 'failed'; last_error = $problem }
@@ -582,12 +589,16 @@ function Invoke-Verify {
     if ($names.Count -eq 0) {
         $problem = 'no runner service is installed on this instance'
     } elseif ($stopped.Count -gt 0 -or $marker) {
-        $cutoff = $bootTime
         if ($stopped.Count -gt 0) {
             $result = 'restarted'
-            $cutoff = Get-Date
+            $snapshot = Get-DiagSnapshot
+        } elseif ($marker.PSObject.Properties['diag_offsets'] -and $null -ne $marker.diag_offsets) {
+            $snapshot = @{}
+            foreach ($entry in $marker.diag_offsets.PSObject.Properties) { $snapshot[$entry.Name] = [long]$entry.Value }
+        } else {
+            $snapshot = Get-DiagSnapshot $bootTime
         }
-        $problem = Restore-Runner (Get-DiagSnapshot $cutoff)
+        $problem = Restore-Runner $snapshot
     }
     if ($problem) {
         $result = 'failed'

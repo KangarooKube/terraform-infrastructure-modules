@@ -19,6 +19,7 @@ SCRIPT_PATH=/opt/gh-runner/gh-runner-servicing.sh
 STATE_DIR=/var/lib/gh-runner/servicing
 STATUS_FILE=$STATE_DIR/status.json
 REBOOT_MARKER=$STATE_DIR/reboot-pending
+DIAG_OFFSETS=$STATE_DIR/diag-offsets
 LOG_FILE=/var/log/gh-runner-servicing.log
 LOCK_FILE=/run/gh-runner-servicing.lock
 APT_OVERRIDE=/etc/apt/apt.conf.d/99gh-runner-servicing
@@ -29,7 +30,6 @@ JOB_MARKERS='received|acknowledging runner request|running job'
 
 FROZEN=()
 DRAINED=false
-DRAIN_EPOCH=
 DRAIN_ERROR=
 REBOOTING=false
 RUN_RESULT=
@@ -103,7 +103,7 @@ os_info() {
 
 take_lock() {
   exec 9>"$LOCK_FILE"
-  flock -n 9
+  flock -w "$${1:-0}" 9
 }
 
 # A new instance is still bootstrapping (this module's oneshot, or a consumer's
@@ -140,9 +140,9 @@ diag_files() {
   done
 }
 
-# Records the size of each runner diag log last written at or before the given
-# epoch (every log when no epoch is given); diag_since then prints only what was
-# logged after it.
+# Records the size of each runner diag log (only those last written at or
+# before the given epoch, when one is given); diag_since then prints only what
+# was logged after it. Logs not in the snapshot are read whole.
 snapshot_diag() {
   local cutoff=$${1:-} file
   SNAP=()
@@ -160,6 +160,21 @@ diag_since() {
     size=$(stat -c %s "$file" 2>/dev/null || echo 0)
     if [ "$size" -gt "$offset" ]; then tail -c +"$((offset + 1))" "$file" 2>/dev/null || true; fi
   done < <(diag_files)
+}
+
+# Keeps the drain snapshot across the servicing reboot, so the verify after boot
+# reads only what the runner logged after it was stopped.
+save_snapshot() {
+  local file
+  for file in "$${!SNAP[@]}"; do printf '%s\t%s\n' "$${SNAP[$file]}" "$file"; done >"$DIAG_OFFSETS"
+}
+
+load_snapshot() {
+  local size file
+  SNAP=()
+  while IFS=$'\t' read -r size file; do
+    if [ -n "$file" ]; then SNAP["$file"]=$size; fi
+  done <"$DIAG_OFFSETS"
 }
 
 worker_running() { pgrep -x Runner.Worker >/dev/null; }
@@ -228,7 +243,7 @@ drain() {
     return 1
   fi
   DRAINED=true
-  DRAIN_EPOCH=$(date +%s)
+  snapshot_diag
   for unit in $(runner_units); do
     case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
       active | activating | reloading)
@@ -266,11 +281,12 @@ drain() {
 }
 
 # Starts the enabled runner services and waits until a listener logs
-# 'Listening for Jobs' after the given epoch. A listener restarted soon after a
-# hard stop can hit a session conflict for a few minutes and exit, so stopped
-# services are started again until the deadline.
+# 'Listening for Jobs' past the caller's SNAP offsets, so a line an earlier
+# listener wrote never counts. A listener restarted soon after a hard stop can
+# hit a session conflict for a few minutes and exit, so stopped services are
+# started again until the deadline.
 restore_runner() {
-  local cutoff=$1 deadline starts=0 unit text units=()
+  local deadline starts=0 unit text units=()
   for unit in $(runner_units); do
     if unit_enabled "$unit"; then units+=("$unit"); fi
   done
@@ -278,7 +294,6 @@ restore_runner() {
     HEALTH_ERROR='no enabled runner service on this instance'
     return 1
   fi
-  snapshot_diag "$cutoff"
   deadline=$(($(date +%s) + 1200))
   while true; do
     if bootstrap_running; then
@@ -330,7 +345,7 @@ finish_run() {
   trap - EXIT
   thaw_listeners
   if [ "$DRAINED" = true ] && [ "$REBOOTING" = false ]; then
-    if ! restore_runner "$DRAIN_EPOCH"; then
+    if ! restore_runner; then
       log "Runner did not come back: $HEALTH_ERROR"
       set_status last_result=failed "last_error=$HEALTH_ERROR"
       rc=1
@@ -357,8 +372,10 @@ do_run() {
     set_status last_result=skipped 'last_error=runner bootstrap not finished' "last_run_end=$(now)"
     return 0
   fi
-  if ! take_lock; then
-    log 'Another servicing run is active'
+  # The hourly health check can hold the lock at the scheduled start; wait it out.
+  if ! take_lock 3600; then
+    log 'Another servicing run is still active after 60 minutes; skipping'
+    set_status last_result=skipped 'last_error=servicing lock busy' "last_run_end=$(now)"
     return 0
   fi
   trap finish_run EXIT
@@ -426,11 +443,12 @@ do_run() {
   fi
 
   if [ -f /var/run/reboot-required ]; then
+    save_snapshot
     printf 'requested_epoch=%s\ninstall_ok=%s\nerror=%s\n' "$(date +%s)" "$([ -z "$error" ] && echo true || echo false)" "$error" >"$REBOOT_MARKER"
     set_status last_result=reboot_pending "last_error=$${error:-null}" "reboot_requested=$(now)" consecutive_deferrals=json:0
     log "Rebooting in 1 minute to finish servicing; the runner restarts after boot"
     if ! shutdown -r +1 'gh-runner OS servicing' >>"$LOG_FILE" 2>&1; then
-      rm -f "$REBOOT_MARKER"
+      rm -f "$REBOOT_MARKER" "$DIAG_OFFSETS"
       set_status last_result=failed 'last_error=could not schedule the servicing reboot'
       return 1
     fi
@@ -450,7 +468,7 @@ do_run() {
 }
 
 do_verify() {
-  local unit units=() stopped=0 result=healthy problem='' requested=0 install_ok=false run_error='' servicing_failed=false key value cutoff
+  local unit units=() stopped=0 result=healthy problem='' requested=0 install_ok=false run_error='' servicing_failed=false key value
   if bootstrap_running; then
     log 'Runner bootstrap is running; leaving the runner to it'
     return 0
@@ -485,12 +503,15 @@ do_verify() {
   if [ "$${#units[@]}" -eq 0 ]; then
     problem='no runner service is installed on this instance'
   elif [ "$stopped" -gt 0 ] || [ -f "$REBOOT_MARKER" ]; then
-    cutoff=$(boot_epoch)
     if [ "$stopped" -gt 0 ]; then
       result=restarted
-      cutoff=$(date +%s)
+      snapshot_diag
+    elif [ -f "$DIAG_OFFSETS" ]; then
+      load_snapshot
+    else
+      snapshot_diag "$(boot_epoch)"
     fi
-    if ! restore_runner "$cutoff"; then problem=$HEALTH_ERROR; fi
+    if ! restore_runner; then problem=$HEALTH_ERROR; fi
   fi
   if [ -n "$problem" ]; then
     result=failed
@@ -508,7 +529,7 @@ do_verify() {
       set_status last_result=failed "last_error=$${run_error:-servicing did not complete}" "last_run_end=$(now)"
       servicing_failed=true
     fi
-    rm -f "$REBOOT_MARKER"
+    rm -f "$REBOOT_MARKER" "$DIAG_OFFSETS"
   fi
   if [ -n "$problem" ] || [ "$servicing_failed" = true ]; then return 1; fi
   return 0

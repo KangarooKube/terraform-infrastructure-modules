@@ -41,9 +41,16 @@ A servicing run:
    unapplied fails the run.
 5. Reboots only when an update requires it. Otherwise, and after the reboot,
    it starts the runner service and waits for the listener to log
-   `Listening for Jobs`. A runner that does not come back, or that GitHub no
+   `Listening for Jobs` after the log offsets recorded just before the runner
+   was stopped (kept across the reboot next to the reboot marker), so a line
+   written by the previous listener never counts. A runner that does not come
+   back, or that GitHub no
    longer recognises, fails the run with that reason. `last_success` only
    advances once the runner is listening again.
+
+Runs and health checks share one lock. A run waits up to 60 minutes for a
+health check holding it, then records `skipped` with
+`last_error = "servicing lock busy"`; a health check never waits for a run.
 
 The health check restarts a runner service that is enabled but stopped,
 completes the post-reboot bookkeeping and resumes a listener left frozen by an
@@ -123,6 +130,39 @@ To service immediately instead of waiting for `start_time`, start
 `gh-runner-servicing` task (Windows, `Start-ScheduledTask`), then poll
 `status` until `last_result` is final. The installer only installs: it never
 reimages the instance, reboots it or changes its runner registration.
+
+### Moving an existing pool to the new module ref
+
+A new ref changes the scale set's `custom_data`, so for registered runners whose
+token has expired, the update must stay model-only:
+
+1. Install servicing on each instance with the installer above first.
+2. Switch the scale set to `upgrade_mode = "Manual"`; an in-place ARM update of
+   `upgradePolicy.mode` does not restart guests. Azure keeps the dormant rolling
+   policy, so add `rolling_upgrade_policy` (plus any policy-owned `identity`
+   and tags) to the consumer's `lifecycle.ignore_changes`.
+3. Set both AzureRM provider features to `false` in the provider that owns the
+   scale set. Both default to `true`, and a `custom_data` change otherwise
+   makes AzureRM call `UpdateInstances` and reimage non-latest instances even in
+   `Manual` mode:
+
+   ```hcl
+   provider "azurerm" {
+     features {
+       virtual_machine_scale_set {
+         roll_instances_when_required = false
+         reimage_on_manual_upgrade    = false
+       }
+     }
+   }
+   ```
+
+4. Apply only a plan with no scale set delete or replace. Existing instances
+   keep their OS disk and registration; new instances get the servicing from
+   `custom_data`.
+
+Policy-managed inline extensions (for example AzureMonitorLinuxAgent or
+AzureSecurityLinuxAgent) are unaffected: servicing adds no extension.
 
 ## Inputs
 
