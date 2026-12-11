@@ -69,3 +69,13 @@ output "rdp_tunnel_via_bastion_hint" {
     local.bastion_name,
   )
 }
+
+output "os_servicing_installer" {
+  description = "Secret-free PowerShell installer that installs or updates the OS servicing on an existing instance without reimaging it or touching the runner registration. Run it as SYSTEM, e.g. `az vmss run-command invoke --command-id RunPowerShellScript --scripts @installer.ps1`."
+  value       = module.os_servicing.installer
+}
+
+output "os_servicing_script_sha256" {
+  description = "SHA-256 of the servicing script; compare with installed_script_sha256 from `C:\\gh-runner\\servicing\\gh-runner-servicing.ps1 -Mode status`."
+  value       = module.os_servicing.script_sha256
+}

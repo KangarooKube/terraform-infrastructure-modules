@@ -245,3 +245,14 @@ variable "job_cleanup_enabled" {
   description = "Install a runner job-completed hook that deletes the job workspace contents. It only touches a workspace strictly beneath the runner work directory and logs, rather than fails the job on, cleanup errors."
   default     = true
 }
+
+variable "os_servicing" {
+  description = "Idle-gated OS security servicing (modules/github-runner/os-servicing). Each day at start_time (UTC) the instance waits up to max_wait_minutes for the runner to go idle, takes it off the queue, installs pending security, critical and rollup updates (including .NET Framework cumulative updates) from Windows Update, reboots only when an update needs it and brings the runner back; an hourly and at-startup health task restarts a stopped runner. Set enabled = false to remove it."
+  type = object({
+    enabled          = optional(bool, true)
+    start_time       = optional(string, "03:00")
+    max_wait_minutes = optional(number, 240)
+  })
+  default  = {}
+  nullable = false
+}

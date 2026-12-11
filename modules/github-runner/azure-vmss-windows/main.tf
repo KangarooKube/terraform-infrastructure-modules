@@ -13,6 +13,13 @@ terraform {
   }
 }
 
+module "os_servicing" {
+  source = "../os-servicing"
+
+  os       = "windows"
+  settings = var.os_servicing
+}
+
 locals {
   standalone = var.network == null
 
@@ -48,6 +55,7 @@ locals {
     rust_toolchain             = var.rust_toolchain
     job_cleanup_enabled        = var.job_cleanup_enabled
     extra_bootstrap_script_b64 = var.extra_bootstrap_script == "" ? "" : base64encode(var.extra_bootstrap_script)
+    os_servicing_script_gz_b64 = module.os_servicing.script_gzip_base64
   })
 
   # Azure writes custom_data to C:\AzureData\CustomData.bin. The extension copies

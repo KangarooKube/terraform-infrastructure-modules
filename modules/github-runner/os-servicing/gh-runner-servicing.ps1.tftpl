@@ -38,6 +38,7 @@ $UpdateCategories = @(
 
 $script:Frozen = @()
 $script:StoppedServices = @()
+$script:DrainTime = $null
 $script:Rebooting = $false
 
 function Get-Now { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
@@ -209,8 +210,7 @@ function Resume-OrphanedListeners {
     }
 }
 
-function Stop-RunnerService([string]$Name) {
-    $null = Invoke-Capture (Join-Path $System32 'sc.exe') @('stop', $Name)
+function Wait-RunnerServiceStopped([string]$Name) {
     $deadline = (Get-Date).AddMinutes(2)
     $killed = $false
     while (@('Stopped', 'Missing') -notcontains (Get-ServiceState $Name)) {
@@ -226,11 +226,30 @@ function Stop-RunnerService([string]$Name) {
     }
 }
 
+function Get-RunnerState {
+    $parts = @(Get-RunnerServiceNames | ForEach-Object { '{0}={1}' -f $_, (Get-ServiceState $_) })
+    $parts += 'listeners=[{0}]' -f (@(Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ' ')
+    $parts += 'workers=[{0}]' -f (@(Get-Process -Name Runner.Worker -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ' ')
+    return ($parts -join ' ')
+}
+
+function Test-RunnerStopped {
+    foreach ($name in Get-RunnerServiceNames) {
+        if (@('Stopped', 'Missing') -notcontains (Get-ServiceState $name)) { return $false }
+    }
+    return (@(Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue).Count -eq 0) -and -not (Test-Worker)
+}
+
 # Takes the runner off the queue without touching a job: after two idle checks
 # the listener is suspended, so it can neither dispatch nor acquire a job, and
 # the runner is checked again. A worker, or a message the listener logged since
 # the first check, means a job raced in: the listener is resumed untouched.
-# Otherwise the services are stopped while the listener is still suspended.
+# Otherwise every runner service is told to stop, the suspended listeners are
+# killed so the services do not wait on them, and drain returns $true only once
+# no runner service, listener or worker is left for three checks 5 seconds
+# apart. A service that cannot be stopped, or a runner still running 7 minutes
+# later, throws: the run then fails before anything is installed and the runner
+# is brought back.
 function Invoke-Drain {
     $snapshot = Get-DiagSnapshot ([datetime]::MaxValue)
     if (Test-Worker) { return $false }
@@ -243,17 +262,35 @@ function Invoke-Drain {
         Resume-Listeners
         return $false
     }
+    $script:DrainTime = Get-Date
+    $stopping = @()
     foreach ($name in Get-RunnerServiceNames) {
         if (@('Stopped', 'Missing') -notcontains (Get-ServiceState $name)) {
             $script:StoppedServices += $name
+            $stopping += $name
             Write-Log ('Stopping runner service {0}' -f $name)
-            Stop-RunnerService $name
+            $output = Invoke-Capture (Join-Path $System32 'sc.exe') @('stop', $name)
+            if ($LASTEXITCODE -ne 0) { Write-Log ('sc.exe stop {0} exited {1}: {2}' -f $name, $LASTEXITCODE, $output.Trim()) }
         }
     }
+    Start-Sleep -Seconds 2
     foreach ($process in $script:Frozen) {
         if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
     }
     $script:Frozen = @()
+    foreach ($name in $stopping) { Wait-RunnerServiceStopped $name }
+    $deadline = (Get-Date).AddMinutes(7)
+    $stable = 0
+    while ($stable -lt 3) {
+        if (Test-RunnerStopped) {
+            $stable++
+        } else {
+            $stable = 0
+            if ((Get-Date) -gt $deadline) { throw ('the runner was still running 7 minutes after stopping it: {0}' -f (Get-RunnerState)) }
+        }
+        if ($stable -lt 3) { Start-Sleep -Seconds 5 }
+    }
+    Write-Log ('Runner stopped: {0}' -f (Get-RunnerState))
     return $true
 }
 
@@ -376,6 +413,7 @@ function Invoke-Run {
     Set-Status @{ last_run_start = (Get-Now); last_run_end = $null; last_result = 'running'; last_error = $null; updates = @() }
     $results = @()
     $drained = $false
+    $runSucceeded = $false
     $exitCode = 0
     try {
         $session = New-Object -ComObject Microsoft.Update.Session
@@ -428,7 +466,11 @@ function Invoke-Run {
 
         $deadline = (Get-Date).AddMinutes($MaxWaitMinutes)
         while ($true) {
-            $drained = [bool](@(Invoke-Drain)[-1])
+            try {
+                $drained = [bool](@(Invoke-Drain)[-1])
+            } catch {
+                throw ('could not take the runner offline; not patching: {0}' -f $_.Exception.Message)
+            }
             if ($drained -or (Get-Date) -gt $deadline) { break }
             Start-Sleep -Seconds 60
         }
@@ -490,7 +532,7 @@ function Invoke-Run {
         } else {
             $values['last_result'] = 'success'
             $values['last_error'] = $null
-            $values['last_success'] = Get-Now
+            $runSucceeded = $true
         }
         Set-Status $values
     } catch {
@@ -500,13 +542,15 @@ function Invoke-Run {
     } finally {
         Resume-Listeners
         if (-not $script:Rebooting -and ($drained -or $script:StoppedServices.Count -gt 0)) {
-            $problem = Restore-Runner (Get-DiagSnapshot (Get-Date))
+            $problem = Restore-Runner (Get-DiagSnapshot $script:DrainTime)
             if ($problem) {
                 Write-Log ('Runner did not come back: {0}' -f $problem)
                 Set-Status @{ last_result = 'failed'; last_error = $problem }
+                $runSucceeded = $false
                 $exitCode = 1
             }
         }
+        if ($runSucceeded) { Set-Status @{ last_success = (Get-Now) } }
         Set-Status @{ last_run_end = (Get-Now) }
     }
     return $exitCode
@@ -520,6 +564,7 @@ function Invoke-Verify {
     $bootTime = Get-BootTime
     $marker = $null
     $runErrors = @()
+    $servicingFailed = $false
     if (Test-Path $RebootMarker) {
         $marker = Get-Content -Raw -Path $RebootMarker | ConvertFrom-Json
         if ($marker.error) { $runErrors += [string]$marker.error }
@@ -564,12 +609,13 @@ function Invoke-Verify {
             $values['last_result'] = 'failed'
             $values['last_error'] = ($runErrors -join '; ')
             if (-not $values['last_error']) { $values['last_error'] = 'servicing did not complete' }
+            $servicingFailed = $true
         }
         $values['last_run_end'] = Get-Now
         Remove-Item -Force -Path $RebootMarker
     }
     Set-Status $values
-    if ($problem) { return 1 }
+    if ($problem -or $servicingFailed) { return 1 }
     return 0
 }
 

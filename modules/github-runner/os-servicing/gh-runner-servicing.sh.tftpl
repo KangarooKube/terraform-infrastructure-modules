@@ -7,6 +7,7 @@
 #   verify   restart a stopped runner and confirm it is listening for jobs
 #   status   print the servicing status as JSON
 # It never registers or removes the runner, so it needs no GitHub token.
+# shellcheck disable=SC1091,SC2016
 set -euo pipefail
 
 MODE="$${1:-status}"
@@ -28,7 +29,10 @@ JOB_MARKERS='received|acknowledging runner request|running job'
 
 FROZEN=()
 DRAINED=false
+DRAIN_EPOCH=
+DRAIN_ERROR=
 REBOOTING=false
+RUN_RESULT=
 HEALTH_ERROR=
 declare -A SNAP=()
 
@@ -183,13 +187,34 @@ resume_orphaned_listeners() {
   done
 }
 
+runner_state() {
+  local unit out=''
+  for unit in $(runner_units); do out+="$unit=$(systemctl is-active "$unit" 2>/dev/null || true) "; done
+  echo "$${out}listeners=[$(pgrep -d' ' -x Runner.Listener || true)] workers=[$(pgrep -d' ' -x Runner.Worker || true)]"
+}
+
+runner_stopped() {
+  local unit
+  for unit in $(runner_units); do
+    case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
+      active | activating | reloading | deactivating) return 1 ;;
+    esac
+  done
+  ! pgrep -x Runner.Listener >/dev/null && ! worker_running
+}
+
 # Takes the runner off the queue without touching a job: after two idle checks
 # the listener is stopped with SIGSTOP, so it can neither dispatch nor acquire a
 # job, and the runner is checked again. A worker, or job traffic logged since
-# the first check, means a job raced in: the listener is resumed untouched.
-# Otherwise the services are stopped while the listener is still frozen.
+# the first check, means a job raced in: the listener is resumed untouched and
+# drain returns 1. Otherwise every runner service is told to stop, the frozen
+# listeners are killed (the runner unit's KillMode=process would otherwise wait
+# 5 minutes on them), and drain returns 0 only once no runner service, listener
+# or worker is left for three checks 5 seconds apart, longer than the runner
+# service's 5 second listener relaunch. A refused stop or a respawned listener
+# returns 2; the caller must then restore the runner and not patch.
 drain() {
-  local text unit pid
+  local text unit pid deadline stable stop_failed=false
   snapshot_diag
   if worker_running; then return 1; fi
   sleep 15
@@ -203,16 +228,40 @@ drain() {
     return 1
   fi
   DRAINED=true
+  DRAIN_EPOCH=$(date +%s)
   for unit in $(runner_units); do
     case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
       active | activating | reloading)
         log "Stopping runner service $unit"
-        systemctl stop "$unit" || true
+        if ! systemctl stop --no-block "$unit" >>"$LOG_FILE" 2>&1; then
+          log "Could not stop runner service $unit"
+          stop_failed=true
+        fi
         ;;
     esac
   done
+  sleep 2
   for pid in "$${FROZEN[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
   FROZEN=()
+  if [ "$stop_failed" = true ]; then
+    DRAIN_ERROR="a runner service refused to stop: $(runner_state)"
+    return 2
+  fi
+  deadline=$(($(date +%s) + 420))
+  stable=0
+  while [ "$stable" -lt 3 ]; do
+    if runner_stopped; then
+      stable=$((stable + 1))
+    else
+      stable=0
+      if [ "$(date +%s)" -gt "$deadline" ]; then
+        DRAIN_ERROR="the runner was still running 7 minutes after stopping it: $(runner_state)"
+        return 2
+      fi
+    fi
+    if [ "$stable" -lt 3 ]; then sleep 5; fi
+  done
+  log "Runner stopped: $(runner_state)"
   return 0
 }
 
@@ -281,11 +330,14 @@ finish_run() {
   trap - EXIT
   thaw_listeners
   if [ "$DRAINED" = true ] && [ "$REBOOTING" = false ]; then
-    if ! restore_runner "$(date +%s)"; then
+    if ! restore_runner "$DRAIN_EPOCH"; then
       log "Runner did not come back: $HEALTH_ERROR"
       set_status last_result=failed "last_error=$HEALTH_ERROR"
       rc=1
     fi
+  fi
+  if [ "$rc" -eq 0 ] && [ -n "$RUN_RESULT" ]; then
+    set_status "last_result=$RUN_RESULT" last_error=null "last_success=$(now)" consecutive_deferrals=json:0
   fi
   if [ "$rc" -ne 0 ] && [ "$(get_status last_result)" = running ]; then
     set_status last_result=failed "last_error=servicing exited with code $rc; see $LOG_FILE"
@@ -295,7 +347,7 @@ finish_run() {
 }
 
 do_run() {
-  local candidates remaining reboot=false deadline deferrals error= installed=()
+  local candidates remaining reboot=false deadline deferrals drain_rc error='' installed=()
   if [ "$ENABLED" != true ]; then
     log 'OS servicing is disabled'
     return 0
@@ -327,7 +379,8 @@ do_run() {
   if [ -z "$candidates" ] && [ "$reboot" = false ]; then
     log 'No pending security updates'
     os_info
-    set_status "$${OS_INFO[@]}" last_result=no_updates "last_success=$(now)" consecutive_deferrals=json:0
+    set_status "$${OS_INFO[@]}"
+    RUN_RESULT=no_updates
     return 0
   fi
 
@@ -343,7 +396,13 @@ do_run() {
   fi
 
   deadline=$(($(date +%s) + MAX_WAIT_MINUTES * 60))
-  until drain; do
+  while true; do
+    if drain; then break; else drain_rc=$?; fi
+    if [ "$drain_rc" -ne 1 ]; then
+      log "Could not take the runner offline; not patching: $DRAIN_ERROR"
+      set_status last_result=failed "last_error=could not take the runner offline: $DRAIN_ERROR"
+      return 1
+    fi
     if [ "$(date +%s)" -gt "$deadline" ]; then
       log "Runner stayed busy for $MAX_WAIT_MINUTES minutes; deferring to the next window"
       set_status last_result=deferred 'last_error=runner busy for the whole servicing window' \
@@ -385,12 +444,13 @@ do_run() {
     set_status "$${OS_INFO[@]}" last_result=failed "last_error=$error" consecutive_deferrals=json:0
     return 1
   fi
-  set_status "$${OS_INFO[@]}" last_result=success last_error=null "last_success=$(now)" consecutive_deferrals=json:0
+  set_status "$${OS_INFO[@]}"
+  RUN_RESULT=success
   return 0
 }
 
 do_verify() {
-  local unit units=() stopped=0 result=healthy problem= requested=0 install_ok=false run_error= key value cutoff
+  local unit units=() stopped=0 result=healthy problem='' requested=0 install_ok=false run_error='' servicing_failed=false key value cutoff
   if bootstrap_running; then
     log 'Runner bootstrap is running; leaving the runner to it'
     return 0
@@ -446,10 +506,11 @@ do_verify() {
     else
       run_error="$${run_error:+$run_error; }$problem"
       set_status last_result=failed "last_error=$${run_error:-servicing did not complete}" "last_run_end=$(now)"
+      servicing_failed=true
     fi
     rm -f "$REBOOT_MARKER"
   fi
-  if [ -n "$problem" ]; then return 1; fi
+  if [ -n "$problem" ] || [ "$servicing_failed" = true ]; then return 1; fi
   return 0
 }
 

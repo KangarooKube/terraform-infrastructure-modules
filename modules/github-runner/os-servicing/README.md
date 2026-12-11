@@ -31,7 +31,10 @@ A servicing run:
    job, then checks again. A `Runner.Worker`, or job traffic the listener
    logged since the first check, means a job raced in: the listener is resumed
    untouched and the run retries a minute later. Otherwise the runner service is
-   stopped. When the runner stays busy for `max_wait_minutes`, the run records
+   stopped and the run waits until no runner service, listener or worker is
+   left. A service that refuses to stop, or a runner still running 7 minutes
+   later, fails the run before anything is installed and the runner is brought
+   back. When the runner stays busy for `max_wait_minutes`, the run records
    `deferred` and tries again the next day.
 4. Installs the updates and checks every result: Windows records each update's
    result code and HRESULT, Linux re-runs the candidate check. Anything left
@@ -39,7 +42,8 @@ A servicing run:
 5. Reboots only when an update requires it. Otherwise, and after the reboot,
    it starts the runner service and waits for the listener to log
    `Listening for Jobs`. A runner that does not come back, or that GitHub no
-   longer recognises, fails the run with that reason.
+   longer recognises, fails the run with that reason. `last_success` only
+   advances once the runner is listening again.
 
 The health check restarts a runner service that is enabled but stopped,
 completes the post-reboot bookkeeping and resumes a listener left frozen by an
@@ -55,7 +59,20 @@ data: `last_result` (`success`, `no_updates`, `deferred`, `reboot_pending`,
 per-update results on Windows), `last_verify`, `last_verify_result`, the OS
 build or running and installed kernels, whether a reboot is pending,
 `installed_script_sha256` and the timer or task state. A non-zero exit from
-`run` or `verify` means the run failed.
+`run` or `verify` means the run failed: `verify` also fails when the servicing
+reboot did not happen within 15 minutes or the updates before it did not all
+apply.
+
+### Recovery
+
+- Runner down after a failed run: run `verify` (`-Mode verify`). It resumes a
+  frozen listener, starts the enabled runner services and waits for
+  `Listening for Jobs`.
+- `last_error` says GitHub no longer knows the runner: the registration is
+  gone and the instance must be reimaged with a fresh registration token.
+- To take servicing off an instance, run an installer rendered with
+  `enabled = false`; it removes the timers or tasks and, on Linux, the apt
+  override.
 
 ## Usage
 

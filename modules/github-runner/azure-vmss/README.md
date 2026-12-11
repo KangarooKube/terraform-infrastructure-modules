@@ -68,10 +68,13 @@ Common knobs (full list in [`vars.tf`](./vars.tf)):
 | `rolling_upgrade_policy` | `{ max_batch_instance_percent = 50, max_unhealthy_instance_percent = 50, max_unhealthy_upgraded_instance_percent = 50, pause_time_between_batches = "PT2M" }` | Applied only for `Automatic`/`Rolling` (invalid for `Manual`). Set to `null` to omit the block. |
 | `health_extension_enabled` | `false`     | Deploys the Application Health (Linux) extension. **Required for `Automatic`/`Rolling`** — without a health signal Azure marks every instance unhealthy and the rolling upgrade fails before the first batch. |
 | `health_extension` | `{ protocol = "tcp", port = 22 }` | Probe used when `health_extension_enabled = true`. `protocol` is `tcp`/`http`/`https`; `request_path` is required (and must return 200) for `http`/`https`. The default `tcp:22` reports healthy whenever sshd is reachable. |
+| `os_servicing`    | `{ enabled = true, start_time = "03:00", max_wait_minutes = 240 }` | Idle-gated OS security servicing, see [OS servicing](#os-servicing). `start_time` is UTC. |
 
 ## Outputs
 
 - Runner pool: `vmss_name`, `vmss_resource_id`, `admin_username`.
+- OS servicing: `os_servicing_installer` (secret-free installer for existing
+  instances) and `os_servicing_script_sha256`.
 - Bastion: `bastion_name`, `bastion_resource_id`, `bastion_public_ip_id`,
   `bastion_public_ip_address`, plus the ready-to-paste hints
   `ssh_via_bastion_hint` and `tunnel_via_bastion_hint`.
@@ -84,6 +87,41 @@ Common knobs (full list in [`vars.tf`](./vars.tf)):
   module's `network` input takes. It resolves only after the Bastion host
   exists, so the Windows pool's subnet is not created while Azure is still
   updating the VNet for Bastion.
+
+## OS servicing
+
+`version = "latest"` only picks a newer image when an instance is created or
+reimaged, and a reimage re-runs the bootstrap with the registration token baked
+into `custom_data`, which expires after an hour. Long-lived runners therefore
+patch themselves in place instead, through the
+[`os-servicing`](../os-servicing/) module:
+
+- cloud-init installs `/opt/gh-runner/gh-runner-servicing.sh` on new instances.
+  Each day at `os_servicing.start_time` (UTC) it waits up to
+  `max_wait_minutes` for the runner to go idle, takes it off the queue
+  without touching a job, installs pending security updates with
+  `unattended-upgrade`, reboots only if an update needs it and brings the
+  runner back. A health check at boot and hourly restarts a stopped runner.
+- `apt-daily-upgrade` stops installing updates on its own
+  (`APT::Periodic::Unattended-Upgrade "0"`), so nothing patches mid-job.
+- No new extension is added and the runner registration is never touched, so
+  no GitHub credential is stored on the instance.
+
+`custom_data` only reaches an instance when it is created or reimaged. To
+service existing instances, run the `os_servicing_installer` output on each
+one, canary first:
+
+```bash
+terraform output -raw os_servicing_installer >installer
+az vmss run-command invoke -g <rg> -n <vmss> --instance-id <id> \
+  --command-id RunShellScript --scripts @installer
+az vmss run-command invoke -g <rg> -n <vmss> --instance-id <id> \
+  --command-id RunShellScript --scripts '/opt/gh-runner/gh-runner-servicing.sh status'
+```
+
+To install without touching this module's state, render the installer
+standalone as described in the [`os-servicing` README](../os-servicing/README.md#install-on-existing-instances-without-an-apply).
+Status, recovery and failure handling are described there too.
 
 ## Shared network with a Windows pool
 
