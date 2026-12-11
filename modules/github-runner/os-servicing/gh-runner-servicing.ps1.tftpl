@@ -138,7 +138,12 @@ function Get-DiagFiles {
     }
     if ($dirs.Count -eq 0) { $dirs = @('C:\actions-runner\_diag') }
     foreach ($dir in @($dirs | Select-Object -Unique)) {
-        Get-ChildItem -Path $dir -Filter 'Runner_*.log' -ErrorAction SilentlyContinue
+        # A directory listing can report a stale size and write time, often zero,
+        # for a log the listener still has open, so both are read from the file.
+        foreach ($file in @(Get-ChildItem -Path $dir -Filter 'Runner_*.log' -ErrorAction SilentlyContinue)) {
+            $file.Refresh()
+            if ($file.Exists) { $file }
+        }
     }
 }
 
