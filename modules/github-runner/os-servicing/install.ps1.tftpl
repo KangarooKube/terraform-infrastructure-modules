@@ -1,0 +1,22 @@
+# Rendered by Terraform (modules/github-runner/os-servicing). Installs or updates
+# the GitHub runner OS servicing on an existing Windows runner instance, for
+# example through `az vmss run-command invoke --command-id RunPowerShellScript`.
+# It carries no secrets and leaves the runner registration alone.
+$ErrorActionPreference = 'Stop'
+$target = 'C:\gh-runner\servicing\gh-runner-servicing.ps1'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+
+$compressed = New-Object System.IO.MemoryStream(, [Convert]::FromBase64String('${script_gzip_base64}'))
+$gzip = New-Object System.IO.Compression.GZipStream($compressed, [IO.Compression.CompressionMode]::Decompress)
+$plain = New-Object System.IO.MemoryStream
+$gzip.CopyTo($plain)
+$gzip.Dispose()
+$bytes = $plain.ToArray()
+$hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+if ($hash -ne '${script_sha256}') { throw ('gh-runner-servicing.ps1 has sha256 {0}, expected ${script_sha256}' -f $hash) }
+
+$temp = $target + '.tmp'
+[IO.File]::WriteAllBytes($temp, $bytes)
+Move-Item -Force -Path $temp -Destination $target
+& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $target -Mode install
+exit $LASTEXITCODE

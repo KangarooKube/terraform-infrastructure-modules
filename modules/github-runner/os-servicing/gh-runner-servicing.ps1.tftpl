@@ -1,0 +1,619 @@
+# Rendered by Terraform (modules/github-runner/os-servicing). Idle-gated OS
+# security servicing for a self-hosted GitHub runner, run as SYSTEM:
+#   install  register the daily servicing task and the boot/hourly health task
+#   run      install pending security updates once the runner is idle, reboot only
+#            if an update needs it, and bring the runner back
+#   verify   restart a stopped runner and confirm it is listening for jobs
+#   status   print the servicing status as JSON
+# It never registers or removes the runner, so it needs no GitHub token.
+param(
+    [ValidateSet('install', 'run', 'verify', 'status')][string]$Mode = 'status'
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$Enabled        = [bool]::Parse('${enabled}')
+$StartTime      = '${start_time}'
+$MaxWaitMinutes = ${max_wait_minutes}
+
+$StateDir     = 'C:\gh-runner\servicing'
+$ScriptPath   = 'C:\gh-runner\servicing\gh-runner-servicing.ps1'
+$StatusFile   = 'C:\gh-runner\servicing\status.json'
+$RebootMarker = 'C:\gh-runner\servicing\reboot-pending.json'
+$LogFile      = 'C:\gh-runner\servicing.log'
+$ReadyFile    = 'C:\gh-runner\ready'
+$RunTask      = 'gh-runner-servicing'
+$VerifyTask   = 'gh-runner-servicing-verify'
+$TaskVersion  = 1
+$ServicesKey  = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$System32     = Join-Path $env:SystemRoot 'System32'
+$JobMarkers   = 'received|acknowledging runner request|running job'
+# Windows Update categories: Security Updates, Critical Updates, Update Rollups.
+$UpdateCategories = @(
+    '0fa1201d-4330-4fa8-8ae9-b877473b6441',
+    'e6cf1350-c01b-414d-a61f-263d14d133b4',
+    '28bc880e-0592-4cbf-8f95-c79b17911d5f'
+)
+
+$script:Frozen = @()
+$script:StoppedServices = @()
+$script:Rebooting = $false
+
+function Get-Now { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+
+function Format-Time($Value) {
+    if (-not $Value -or $Value.Year -lt 2000) { return $null }
+    return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Write-Log([string]$Message) {
+    $line = '{0} [{1}] {2}' -f (Get-Now), $Mode, $Message
+    Write-Host $line
+    try { Add-Content -Path $LogFile -Value $line -Encoding UTF8 } catch { Write-Host ('Could not write {0}: {1}' -f $LogFile, $_.Exception.Message) }
+}
+
+function Get-Status {
+    $status = @{}
+    if (Test-Path $StatusFile) {
+        try {
+            $saved = Get-Content -Raw -Path $StatusFile | ConvertFrom-Json
+            foreach ($property in $saved.PSObject.Properties) { $status[$property.Name] = $property.Value }
+        } catch {
+            Write-Log ('Ignoring unreadable status file: {0}' -f $_.Exception.Message)
+        }
+    }
+    return $status
+}
+
+function Set-Status([hashtable]$Values) {
+    $status = Get-Status
+    foreach ($key in $Values.Keys) { $status[$key] = $Values[$key] }
+    $status['updated_at'] = Get-Now
+    $temp = $StatusFile + '.tmp'
+    [IO.File]::WriteAllText($temp, ($status | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force -Path $temp -Destination $StatusFile
+}
+
+function Get-BootTime { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime }
+
+function Get-OsInfo {
+    $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $netfx = Get-ItemProperty -ErrorAction SilentlyContinue 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+    $release = $null
+    if ($netfx) { $release = $netfx.Release }
+    return @{
+        os_build                 = '{0}.{1}' -f $version.CurrentBuild, $version.UBR
+        dotnet_framework_release = $release
+        last_boot                = Format-Time (Get-BootTime)
+    }
+}
+
+function Invoke-Capture([string]$FilePath, [string[]]$ArgumentList = @()) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return (& $FilePath @ArgumentList 2>&1 | Out-String)
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+# Held for the whole run so the health task never restarts a runner that
+# servicing stopped on purpose. A run killed mid-way abandons it, which frees it.
+function Enter-ServicingLock {
+    $script:Mutex = New-Object System.Threading.Mutex($false, 'Global\gh-runner-servicing')
+    try {
+        return $script:Mutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        return $true
+    }
+}
+
+function Get-RunnerServiceNames {
+    return @(Get-ChildItem $ServicesKey | Where-Object { $_.PSChildName -like 'actions.runner.*' } | ForEach-Object { $_.PSChildName })
+}
+
+function Get-ServiceState([string]$Name) {
+    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $service) { return 'Missing' }
+    return [string]$service.Status
+}
+
+function Test-ServiceDisabled([string]$Name) {
+    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    return (-not $service) -or ([string]$service.StartType -eq 'Disabled')
+}
+
+function Test-Worker {
+    return @(Get-Process -Name Runner.Worker -ErrorAction SilentlyContinue).Count -gt 0
+}
+
+function Get-DiagFiles {
+    $dirs = @()
+    foreach ($name in Get-RunnerServiceNames) {
+        $imagePath = (Get-ItemProperty -Path (Join-Path $ServicesKey $name) -ErrorAction SilentlyContinue).ImagePath
+        if ($imagePath -match '^"?([^"]+)\\bin\\RunnerService\.exe') { $dirs += Join-Path $Matches[1] '_diag' }
+    }
+    if ($dirs.Count -eq 0) { $dirs = @('C:\actions-runner\_diag') }
+    foreach ($dir in @($dirs | Select-Object -Unique)) {
+        Get-ChildItem -Path $dir -Filter 'Runner_*.log' -ErrorAction SilentlyContinue
+    }
+}
+
+# Records the length of each runner diag log last written at or before $Cutoff;
+# Get-DiagSince then returns only what was logged after it.
+function Get-DiagSnapshot([datetime]$Cutoff) {
+    $snapshot = @{}
+    foreach ($file in @(Get-DiagFiles)) {
+        if ($file.LastWriteTime -le $Cutoff) { $snapshot[$file.FullName] = $file.Length }
+    }
+    return $snapshot
+}
+
+function Get-DiagSince([hashtable]$Snapshot) {
+    $text = New-Object System.Text.StringBuilder
+    foreach ($file in @(Get-DiagFiles)) {
+        $offset = 0L
+        if ($Snapshot.ContainsKey($file.FullName)) { $offset = [long]$Snapshot[$file.FullName] }
+        if ($file.Length -le $offset) { continue }
+        $stream = New-Object System.IO.FileStream($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        try {
+            $null = $stream.Seek($offset, [IO.SeekOrigin]::Begin)
+            $null = $text.Append((New-Object System.IO.StreamReader($stream)).ReadToEnd())
+        } finally {
+            $stream.Dispose()
+        }
+    }
+    return $text.ToString()
+}
+
+function Initialize-Nt {
+    if (-not ('GhRunner.Nt' -as [type])) {
+        Add-Type -Namespace GhRunner -Name Nt -MemberDefinition @'
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr processHandle);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr processHandle);
+'@
+    }
+}
+
+function Suspend-Listeners {
+    Initialize-Nt
+    foreach ($process in @(Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue)) {
+        $rc = [GhRunner.Nt]::NtSuspendProcess($process.Handle)
+        if ($rc -ne 0) { throw ('NtSuspendProcess failed for Runner.Listener {0}: 0x{1:X8}' -f $process.Id, $rc) }
+        $script:Frozen += $process
+    }
+}
+
+function Resume-Listeners {
+    if ($script:Frozen.Count -eq 0) { return }
+    Initialize-Nt
+    foreach ($process in $script:Frozen) {
+        if (-not $process.HasExited) { $null = [GhRunner.Nt]::NtResumeProcess($process.Handle) }
+    }
+    $script:Frozen = @()
+}
+
+# Resumes a listener left suspended by an interrupted run. Only a process whose
+# threads are all suspended is touched, so CLR-internal suspensions are not.
+function Resume-OrphanedListeners {
+    foreach ($process in @(Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue)) {
+        $threads = @($process.Threads)
+        $suspended = @($threads | Where-Object { [string]$_.ThreadState -eq 'Wait' -and [string]$_.WaitReason -eq 'Suspended' })
+        if ($threads.Count -gt 0 -and $suspended.Count -eq $threads.Count) {
+            Write-Log ('Resuming Runner.Listener {0} left suspended by an interrupted servicing run' -f $process.Id)
+            $script:Frozen = @($process)
+            Resume-Listeners
+        }
+    }
+}
+
+function Stop-RunnerService([string]$Name) {
+    $null = Invoke-Capture (Join-Path $System32 'sc.exe') @('stop', $Name)
+    $deadline = (Get-Date).AddMinutes(2)
+    $killed = $false
+    while (@('Stopped', 'Missing') -notcontains (Get-ServiceState $Name)) {
+        if ((Get-Date) -gt $deadline) {
+            if ($killed) { throw ('Runner service {0} did not stop' -f $Name) }
+            Write-Log ('Runner service {0} is still stopping; terminating its process' -f $Name)
+            $service = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name)
+            if ($service -and $service.ProcessId) { Stop-Process -Id $service.ProcessId -Force -ErrorAction SilentlyContinue }
+            $killed = $true
+            $deadline = (Get-Date).AddMinutes(1)
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# Takes the runner off the queue without touching a job: after two idle checks
+# the listener is suspended, so it can neither dispatch nor acquire a job, and
+# the runner is checked again. A worker, or a message the listener logged since
+# the first check, means a job raced in: the listener is resumed untouched.
+# Otherwise the services are stopped while the listener is still suspended.
+function Invoke-Drain {
+    $snapshot = Get-DiagSnapshot ([datetime]::MaxValue)
+    if (Test-Worker) { return $false }
+    Start-Sleep -Seconds 15
+    if (Test-Worker) { return $false }
+    Suspend-Listeners
+    Start-Sleep -Seconds 3
+    if ((Test-Worker) -or ((Get-DiagSince $snapshot) -match $JobMarkers)) {
+        Write-Log 'A job arrived while draining; resuming the runner'
+        Resume-Listeners
+        return $false
+    }
+    foreach ($name in Get-RunnerServiceNames) {
+        if (@('Stopped', 'Missing') -notcontains (Get-ServiceState $name)) {
+            $script:StoppedServices += $name
+            Write-Log ('Stopping runner service {0}' -f $name)
+            Stop-RunnerService $name
+        }
+    }
+    foreach ($process in $script:Frozen) {
+        if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+    }
+    $script:Frozen = @()
+    return $true
+}
+
+# Starts the enabled runner services and waits until a listener logs
+# 'Listening for Jobs' after the snapshot. A listener restarted soon after a
+# hard stop can hit a session conflict for a few minutes and exit, so stopped
+# services are started again until the deadline. Returns $null when healthy,
+# otherwise the problem.
+function Restore-Runner([hashtable]$Snapshot, [int]$TimeoutMinutes = 20) {
+    $names = @(Get-RunnerServiceNames | Where-Object { -not (Test-ServiceDisabled $_) })
+    if ($names.Count -eq 0) { return 'no enabled runner service on this instance' }
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $starts = 0
+    while ($true) {
+        if (-not (Test-Path $ReadyFile)) {
+            Write-Log 'Runner bootstrap is running; leaving the runner to it'
+            return $null
+        }
+        foreach ($name in $names) {
+            if ((Get-ServiceState $name) -eq 'Stopped') {
+                if ($starts -ge 5) { return ('runner service {0} keeps stopping; see its _diag logs' -f $name) }
+                $starts++
+                Write-Log ('Starting runner service {0}' -f $name)
+                $null = Invoke-Capture (Join-Path $System32 'sc.exe') @('start', $name)
+            }
+        }
+        $log = Get-DiagSince $Snapshot
+        if ($log -match 'reconfigure the runner') {
+            return 'GitHub no longer knows this runner; reimage the instance with a fresh registration token'
+        }
+        if ($log -match 'Listening for Jobs') {
+            Write-Log 'Runner is listening for jobs'
+            return $null
+        }
+        if ((Get-Date) -gt $deadline) { return ('runner did not report Listening for Jobs within {0} minutes' -f $TimeoutMinutes) }
+        Start-Sleep -Seconds 10
+    }
+}
+
+function Test-RebootPending {
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { return $true }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { return $true }
+    return [bool](New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+}
+
+function Get-UpdateInfo($Update) {
+    return @{
+        title    = $Update.Title
+        kb       = (@($Update.KBArticleIDs) | ForEach-Object { 'KB' + $_ }) -join ','
+        severity = $Update.MsrcSeverity
+    }
+}
+
+function Register-ServicingTasks {
+    $powershell = Join-Path $System32 'WindowsPowerShell\v1.0\powershell.exe'
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    $startAt = [datetime]::ParseExact($StartTime, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture, $styles).ToLocalTime()
+
+    $runAction = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode run' -f $ScriptPath)
+    $runTrigger = New-ScheduledTaskTrigger -Daily -At $startAt
+    $runSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes ($MaxWaitMinutes + 360))
+    $null = Register-ScheduledTask -TaskName $RunTask -Action $runAction -Trigger $runTrigger -Principal $principal -Settings $runSettings -Force
+
+    $verifyAction = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode verify' -f $ScriptPath)
+    $verifyTriggers = @(
+        (New-ScheduledTaskTrigger -AtStartup),
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 1))
+    )
+    $verifySettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 45)
+    $null = Register-ScheduledTask -TaskName $VerifyTask -Action $verifyAction -Trigger $verifyTriggers -Principal $principal -Settings $verifySettings -Force
+}
+
+function Invoke-Install {
+    if ($PSCommandPath -ne $ScriptPath) { Copy-Item -Force -Path $PSCommandPath -Destination $ScriptPath }
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $ScriptPath).Hash.ToLowerInvariant()
+    $schedule = 'daily {0} UTC, waiting up to {1} minutes for an idle runner' -f $StartTime, $MaxWaitMinutes
+    $signature = '{0}|{1}|{2}' -f $TaskVersion, $StartTime, $MaxWaitMinutes
+    if ($Enabled) {
+        $status = Get-Status
+        $present = (Get-ScheduledTask -TaskName $RunTask -ErrorAction SilentlyContinue) -and (Get-ScheduledTask -TaskName $VerifyTask -ErrorAction SilentlyContinue)
+        # Re-registering a task that is mid-run could end it, so unchanged tasks are left alone.
+        if ($present -and $status['task_signature'] -eq $signature) {
+            Write-Log 'Servicing tasks already registered'
+        } else {
+            Register-ServicingTasks
+            Write-Log ('Registered {0} ({1}) and {2} (at startup and hourly)' -f $RunTask, $schedule, $VerifyTask)
+        }
+    } else {
+        foreach ($task in @($RunTask, $VerifyTask)) {
+            if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskName $task -Confirm:$false
+                Write-Log ('Removed {0}' -f $task)
+            }
+        }
+        $schedule = 'disabled'
+        $signature = $null
+    }
+    $values = Get-OsInfo
+    $values['enabled'] = $Enabled
+    $values['script_sha256'] = $hash
+    $values['installed_at'] = Get-Now
+    $values['schedule'] = $schedule
+    $values['task_signature'] = $signature
+    Set-Status $values
+    Write-Log ('OS servicing installed: enabled={0}, {1}, script sha256 {2}' -f $Enabled, $schedule, $hash)
+    return 0
+}
+
+function Invoke-Run {
+    if (-not $Enabled) { Write-Log 'OS servicing is disabled'; return 0 }
+    if (-not (Test-Path $ReadyFile)) {
+        Write-Log 'Runner bootstrap has not finished; skipping'
+        Set-Status @{ last_result = 'skipped'; last_error = 'runner bootstrap not finished'; last_run_end = (Get-Now) }
+        return 0
+    }
+    if (-not (Enter-ServicingLock)) { Write-Log 'Another servicing run is active'; return 0 }
+
+    $status = Get-Status
+    Set-Status @{ last_run_start = (Get-Now); last_run_end = $null; last_result = 'running'; last_error = $null; updates = @() }
+    $results = @()
+    $drained = $false
+    $exitCode = 0
+    try {
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $session.ClientApplicationID = 'gh-runner-servicing'
+        Write-Log 'Searching Windows Update for security, critical and rollup updates'
+        $found = $session.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software' and BrowseOnly=0")
+        $selected = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($update in $found.Updates) {
+            $categories = @($update.Categories | ForEach-Object { $_.CategoryID })
+            if (@($categories | Where-Object { $UpdateCategories -contains $_ }).Count -gt 0) {
+                if (-not $update.EulaAccepted) { $update.AcceptEula() }
+                $null = $selected.Add($update)
+                Write-Log ('Pending: {0}' -f $update.Title)
+            }
+        }
+        $rebootPending = Test-RebootPending
+        if ($selected.Count -eq 0 -and -not $rebootPending) {
+            Write-Log 'No pending security updates'
+            $values = Get-OsInfo
+            $values['last_result'] = 'no_updates'
+            $values['last_success'] = Get-Now
+            $values['consecutive_deferrals'] = 0
+            Set-Status $values
+            return 0
+        }
+
+        $failed = $false
+        $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        if ($selected.Count -gt 0) {
+            Write-Log ('Downloading {0} update(s) before draining the runner' -f $selected.Count)
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $selected
+            $null = $downloader.Download()
+            for ($i = 0; $i -lt $selected.Count; $i++) {
+                $update = $selected.Item($i)
+                if ($update.IsDownloaded) {
+                    $null = $toInstall.Add($update)
+                } else {
+                    $info = Get-UpdateInfo $update
+                    $info['result'] = 'download_failed'
+                    $results += $info
+                    $failed = $true
+                    Write-Log ('Download failed: {0}' -f $update.Title)
+                }
+            }
+            if ($toInstall.Count -eq 0 -and -not $rebootPending) { throw 'no update could be downloaded' }
+        } else {
+            Write-Log 'A reboot is pending from an earlier update'
+        }
+
+        $deadline = (Get-Date).AddMinutes($MaxWaitMinutes)
+        while ($true) {
+            $drained = [bool](@(Invoke-Drain)[-1])
+            if ($drained -or (Get-Date) -gt $deadline) { break }
+            Start-Sleep -Seconds 60
+        }
+        if (-not $drained) {
+            $deferrals = 1
+            if ($status['consecutive_deferrals']) { $deferrals = [int]$status['consecutive_deferrals'] + 1 }
+            Write-Log ('Runner stayed busy for {0} minutes; deferring to the next window' -f $MaxWaitMinutes)
+            Set-Status @{ last_result = 'deferred'; last_error = 'runner busy for the whole servicing window'; consecutive_deferrals = $deferrals; updates = $results }
+            return 0
+        }
+        Write-Log 'Runner drained'
+
+        $installRebootRequired = $false
+        if ($toInstall.Count -gt 0) {
+            Write-Log ('Installing {0} update(s)' -f $toInstall.Count)
+            $installer = $session.CreateUpdateInstaller()
+            try { $installer.ForceQuiet = $true } catch { Write-Log 'ForceQuiet is not supported; continuing' }
+            $installer.Updates = $toInstall
+            $installation = $installer.Install()
+            $installRebootRequired = [bool]$installation.RebootRequired
+            for ($i = 0; $i -lt $toInstall.Count; $i++) {
+                $update = $toInstall.Item($i)
+                $result = $installation.GetUpdateResult($i)
+                $info = Get-UpdateInfo $update
+                $info['result_code'] = $result.ResultCode
+                $info['hresult'] = '0x{0:X8}' -f $result.HResult
+                $info['reboot_required'] = [bool]$result.RebootRequired
+                $info['result'] = switch ($result.ResultCode) { 2 { 'succeeded' } 3 { 'succeeded_with_errors' } 4 { 'failed' } 5 { 'aborted' } default { 'not_completed' } }
+                if ($result.ResultCode -ne 2) { $failed = $true }
+                $results += $info
+                Write-Log ('{0}: {1} (HResult {2})' -f $info['result'], $update.Title, $info['hresult'])
+            }
+        }
+
+        $errorText = $null
+        if ($failed) { $errorText = 'one or more updates did not install; see updates' }
+        if ($installRebootRequired -or (Test-RebootPending)) {
+            $marker = @{ requested_at = (Get-Now); install_ok = (-not $failed); error = $errorText }
+            [IO.File]::WriteAllText($RebootMarker, ($marker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+            Set-Status @{ last_result = 'reboot_pending'; last_error = $errorText; updates = $results; reboot_requested = (Get-Now); consecutive_deferrals = 0 }
+            Write-Log 'Rebooting in 60 seconds to finish servicing; the runner restarts after boot'
+            $output = Invoke-Capture (Join-Path $System32 'shutdown.exe') @('/r', '/t', '60', '/d', 'p:2:17', '/c', 'gh-runner OS servicing')
+            if ($LASTEXITCODE -ne 0) {
+                Remove-Item -Force -Path $RebootMarker
+                throw ('could not schedule the servicing reboot (shutdown.exe {0}): {1}' -f $LASTEXITCODE, $output.Trim())
+            }
+            $script:Rebooting = $true
+            return 0
+        }
+
+        $values = Get-OsInfo
+        $values['updates'] = $results
+        $values['consecutive_deferrals'] = 0
+        if ($failed) {
+            Write-Log ('Servicing failed: {0}' -f $errorText)
+            $values['last_result'] = 'failed'
+            $values['last_error'] = $errorText
+            $exitCode = 1
+        } else {
+            $values['last_result'] = 'success'
+            $values['last_error'] = $null
+            $values['last_success'] = Get-Now
+        }
+        Set-Status $values
+    } catch {
+        Write-Log ('Servicing failed: {0}' -f $_.Exception.Message)
+        Set-Status @{ last_result = 'failed'; last_error = $_.Exception.Message; updates = $results }
+        $exitCode = 1
+    } finally {
+        Resume-Listeners
+        if (-not $script:Rebooting -and ($drained -or $script:StoppedServices.Count -gt 0)) {
+            $problem = Restore-Runner (Get-DiagSnapshot (Get-Date))
+            if ($problem) {
+                Write-Log ('Runner did not come back: {0}' -f $problem)
+                Set-Status @{ last_result = 'failed'; last_error = $problem }
+                $exitCode = 1
+            }
+        }
+        Set-Status @{ last_run_end = (Get-Now) }
+    }
+    return $exitCode
+}
+
+function Invoke-Verify {
+    if (-not (Test-Path $ReadyFile)) { Write-Log 'Runner bootstrap has not finished; leaving the runner to it'; return 0 }
+    if (-not (Enter-ServicingLock)) { Write-Log 'A servicing run is active'; return 0 }
+    Resume-OrphanedListeners
+
+    $bootTime = Get-BootTime
+    $marker = $null
+    $runErrors = @()
+    if (Test-Path $RebootMarker) {
+        $marker = Get-Content -Raw -Path $RebootMarker | ConvertFrom-Json
+        if ($marker.error) { $runErrors += [string]$marker.error }
+        $requested = ([datetime]$marker.requested_at).ToUniversalTime()
+        if ($requested -gt $bootTime.ToUniversalTime()) {
+            if (((Get-Date).ToUniversalTime() - $requested).TotalMinutes -lt 15) { Write-Log 'The servicing reboot is pending'; return 0 }
+            $runErrors += 'the servicing reboot did not happen'
+        }
+    }
+
+    $names = Get-RunnerServiceNames
+    $stopped = @($names | Where-Object { (Get-ServiceState $_) -ne 'Running' -and -not (Test-ServiceDisabled $_) })
+    $problem = $null
+    $result = 'healthy'
+    if ($names.Count -eq 0) {
+        $problem = 'no runner service is installed on this instance'
+    } elseif ($stopped.Count -gt 0 -or $marker) {
+        $cutoff = $bootTime
+        if ($stopped.Count -gt 0) {
+            $result = 'restarted'
+            $cutoff = Get-Date
+        }
+        $problem = Restore-Runner (Get-DiagSnapshot $cutoff)
+    }
+    if ($problem) {
+        $result = 'failed'
+        Write-Log ('Runner is not healthy: {0}' -f $problem)
+    }
+
+    $values = Get-OsInfo
+    $values['last_verify'] = Get-Now
+    $values['last_verify_result'] = $result
+    $values['last_verify_error'] = $problem
+    if ($marker) {
+        if ($problem) { $runErrors += $problem }
+        if ($marker.install_ok -and $runErrors.Count -eq 0) {
+            Write-Log 'Servicing completed after the reboot'
+            $values['last_result'] = 'success'
+            $values['last_success'] = Get-Now
+            $values['last_error'] = $null
+        } else {
+            $values['last_result'] = 'failed'
+            $values['last_error'] = ($runErrors -join '; ')
+            if (-not $values['last_error']) { $values['last_error'] = 'servicing did not complete' }
+        }
+        $values['last_run_end'] = Get-Now
+        Remove-Item -Force -Path $RebootMarker
+    }
+    Set-Status $values
+    if ($problem) { return 1 }
+    return 0
+}
+
+function Invoke-StatusReport {
+    $status = Get-Status
+    foreach ($task in @($RunTask, $VerifyTask)) {
+        $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+        if ($info) {
+            $status[$task] = @{
+                last_run_time    = Format-Time $info.LastRunTime
+                last_task_result = $info.LastTaskResult
+                next_run_time    = Format-Time $info.NextRunTime
+            }
+        } else {
+            $status[$task] = 'not registered'
+        }
+    }
+    $services = @{}
+    foreach ($name in Get-RunnerServiceNames) { $services[$name] = '{0}/{1}' -f (Get-ServiceState $name), (Get-Service -Name $name).StartType }
+    $status['runner_services'] = $services
+    if (Test-Path $ScriptPath) { $status['installed_script_sha256'] = (Get-FileHash -Algorithm SHA256 -Path $ScriptPath).Hash.ToLowerInvariant() }
+    $status['reboot_pending_now'] = Test-RebootPending
+    $live = Get-OsInfo
+    foreach ($key in $live.Keys) { $status[$key] = $live[$key] }
+    [Console]::Out.WriteLine(($status | ConvertTo-Json -Depth 6))
+    return 0
+}
+
+New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+$code = 1
+try {
+    switch ($Mode) {
+        'install' { $code = Invoke-Install }
+        'run' { $code = Invoke-Run }
+        'verify' { $code = Invoke-Verify }
+        'status' { $code = Invoke-StatusReport }
+    }
+} catch {
+    $message = $_.Exception.Message
+    Write-Log ('Failed: {0}' -f $message)
+    Write-Log $_.ScriptStackTrace
+    if ($Mode -eq 'run') {
+        try { Set-Status @{ last_result = 'failed'; last_error = $message; last_run_end = (Get-Now) } } catch { Write-Log 'Could not record the failure in the status file' }
+    }
+    $code = 1
+}
+exit ([int]@($code)[-1])

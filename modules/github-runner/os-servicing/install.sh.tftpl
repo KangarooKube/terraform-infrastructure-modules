@@ -1,0 +1,19 @@
+#!/bin/sh
+# Rendered by Terraform (modules/github-runner/os-servicing). Installs or updates
+# the GitHub runner OS servicing on an existing Linux runner instance, for
+# example through `az vmss run-command invoke --command-id RunShellScript`.
+# It carries no secrets and leaves the runner registration alone.
+set -eu
+target=/opt/gh-runner/gh-runner-servicing.sh
+install -d -m 0755 /opt/gh-runner
+tmp=$(mktemp /opt/gh-runner/.gh-runner-servicing.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+echo '${script_gzip_base64}' | base64 -d | gunzip >"$tmp"
+if ! echo "${script_sha256}  $tmp" | sha256sum -c --status; then
+  echo "gh-runner-servicing.sh does not match sha256 ${script_sha256}" >&2
+  exit 1
+fi
+chmod 0755 "$tmp"
+mv -f "$tmp" "$target"
+trap - EXIT
+exec /bin/bash "$target" install
